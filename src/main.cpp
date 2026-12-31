@@ -1,4 +1,4 @@
-// Kizami 004 — Qt 6 / QTermWidget 6 / Linux / C++17
+// Kizami 005 — Qt 6 / QTermWidget 6 / Linux / C++17
 #include <QtWidgets>
 #include <qtermwidget6/qtermwidget.h>
 
@@ -12,8 +12,82 @@ protected:
     }
 };
 
+// Animate only the selection marker. The actual shell switches immediately.
+class SessionTabs final : public QTabBar {
+    QVariantAnimation slide;
+    QRect marker;
+    QColor ink;
+    int selected = -1;
+    bool pending = false;
+
+    QRect target() const {
+        QRect r = tabRect(currentIndex());
+        return QRect(r.left(), height() - 2, r.width(), 2);
+    }
+
+    void sync() {
+        if (currentIndex() < 0) {
+            slide.stop();
+            marker = {};
+            selected = -1;
+            update();
+            return;
+        }
+        const QRect end = target();
+        const bool changed = selected != currentIndex();
+        selected = currentIndex();
+        slide.stop();
+        if (!changed || !isVisible() || marker.isEmpty() ||
+            qEnvironmentVariableIntValue("KIZAMI_REDUCED_MOTION") != 0) {
+            marker = end;
+            update();
+            return;
+        }
+        slide.setStartValue(marker);
+        slide.setEndValue(end);
+        slide.start();
+    }
+
+    // Let Qt finish laying out renamed tabs and scroll buttons first.
+    void scheduleSync() {
+        if (pending) return;
+        pending = true;
+        QTimer::singleShot(0, this, [this] {
+            pending = false;
+            if (slide.state() == QAbstractAnimation::Running &&
+                selected == currentIndex() && slide.endValue().toRect() == target())
+                return;
+            sync();
+        });
+    }
+protected:
+    void tabLayoutChange() override {
+        QTabBar::tabLayoutChange();
+        scheduleSync();
+    }
+    void paintEvent(QPaintEvent *event) override {
+        QTabBar::paintEvent(event);
+        if (currentIndex() < 0) return;
+        QPainter p(this);
+        p.fillRect(slide.state() == QAbstractAnimation::Running ? marker : target(), ink);
+    }
+public:
+    SessionTabs() {
+        setDrawBase(false);
+        slide.setDuration(160);
+        slide.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&slide, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
+            marker = v.toRect();
+            update();
+        });
+        connect(this, &QTabBar::currentChanged, this, [this](int){ scheduleSync(); });
+    }
+    void setAccent(const QColor &color) { ink = color; update(); }
+    void refreshMarker() { scheduleSync(); }
+};
+
 class Kizami final : public QMainWindow {
-    QTabBar *tabs = new QTabBar;
+    SessionTabs *tabs = new SessionTabs;
     QStackedWidget *pages = new QStackedWidget;
     QLabel *counter = new QLabel;
     bool closing = false;
@@ -63,6 +137,7 @@ class Kizami final : public QMainWindow {
         {
             QSignalBlocker guard(tabs);
             tabs->removeTab(i);
+            tabs->refreshMarker();
             pages->removeWidget(term);
         }
         term->deleteLater();
@@ -112,11 +187,25 @@ class Kizami final : public QMainWindow {
         term->setMargin(18);
         term->setTerminalSizeHint(false);
         term->setTerminalOpacity(1.0);
+        term->setKeyboardCursorShape(Konsole::Emulation::KeyboardCursorShape::IBeamCursor);
         term->setBlinkingCursor(true);
 
         const int i = pages->addWidget(term);
         tabs->addTab("Terminal");
+        auto *dismiss = new QPushButton("×", tabs);
+        dismiss->setFixedSize(18, 18);
+        dismiss->setFocusPolicy(Qt::NoFocus);
+        dismiss->setAccessibleName("Close tab");
+        dismiss->setToolTip("Close tab");
+        dismiss->setStyleSheet(
+            "QPushButton {background: transparent; color: #a59f97; border: none; font-size: 14px;}"
+            "QPushButton:hover {background: #39393c; color: #fff8eb; border-radius: 3px;}");
+        tabs->setTabButton(i, QTabBar::RightSide, dismiss);
+        connect(dismiss, &QPushButton::clicked, term, [this, term] {
+            requestClose(pages->indexOf(term));
+        });
         label(i, path);
+        tabs->refreshMarker();
         connect(term, &QTermWidget::currentDirectoryChanged, this,
                 [this, term](const QString &dir) {
             if (QDir::isAbsolutePath(dir)) label(pages->indexOf(term), dir);
@@ -158,8 +247,8 @@ public:
         const auto style = QString(R"(
             QFrame { background: #19191b; color: #a59f97; font: 10pt "DotMatrix Mono"; }
             QLabel#ink { color: %1; }
-            QTabBar::tab { color: #a59f97; padding: 8px 10px; border-bottom: 2px solid transparent; }
-            QTabBar::tab:selected { background: #28282a; color: %1; border-bottom-color: %1; }
+            QTabBar::tab { border: none; color: #a59f97; padding: 8px 10px; border-bottom: 2px solid transparent; }
+            QTabBar::tab:selected { background: #28282a; color: %1; border-bottom-color: transparent; }
             QPushButton { background: transparent; border: none; color: #dedede; font-size: 16px; }
             QPushButton:hover { background: #353538; color: %1; }
         )").arg(accent);
@@ -176,7 +265,7 @@ public:
         tabs->setFont(QFont("DotMatrix Mono", 10));
         tabs->setExpanding(false);
         tabs->setUsesScrollButtons(true);
-        tabs->setTabsClosable(true);
+        tabs->setAccent(QColor(accent));
         tabs->setElideMode(Qt::ElideRight);
         tabs->setMinimumWidth(90);
         tabs->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
@@ -202,7 +291,7 @@ public:
         status->addWidget(counter);
 
         connect(tabs, &QTabBar::currentChanged, this, &Kizami::activate);
-        connect(tabs, &QTabBar::tabCloseRequested, this, &Kizami::requestClose);
+
         auto key = [this](QString sequence, auto fn) {
             auto *shortcut = new QShortcut(QKeySequence(sequence), this);
             connect(shortcut, &QShortcut::activated, this, fn);
