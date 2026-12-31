@@ -1,10 +1,104 @@
-// Kizami 008b — Qt 6 / QTermWidget 6 / Linux / C++17
+// Kizami 009 — Qt 6 / QTermWidget 6 / Linux / C++17
 #include <QtWidgets>
 #include <QScopedValueRollback>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <qtermwidget6/qtermwidget.h>
+
+// Preserve QCheckBox keyboard navigation, accessible state and toggled signals.
+class StudioSwitch final : public QCheckBox {
+    QVariantAnimation travel;
+    qreal position=0;
+public:
+    explicit StudioSwitch(const QString &name) : QCheckBox(name) {
+        setCursor(Qt::PointingHandCursor);
+        setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+        setFixedHeight(29);
+        travel.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&travel,&QVariantAnimation::valueChanged,this,[this](const QVariant &v){
+            position=v.toReal(); update();
+        });
+        connect(this,&QCheckBox::toggled,this,[this](bool on){
+            travel.stop();
+            const qreal end=on ? 1.0 : 0.0;
+            if (!isVisible() || qEnvironmentVariableIntValue("KIZAMI_REDUCED_MOTION")
+                || objectName()=="motion") {
+                position=end; update(); return;
+            }
+            travel.setDuration(qMax(1,qRound(145*qAbs(end-position))));
+            travel.setStartValue(position);
+            travel.setEndValue(end);
+            travel.start();
+        });
+    }
+    bool hitButton(const QPoint &pt) const override { return rect().contains(pt); }
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        if (!isEnabled()) p.setOpacity(0.5);
+        QColor ink(property("accent").toString());
+        if (!ink.isValid()) ink=QColor("#dedede");
+        p.setPen(QColor("#eeeae3"));
+        p.drawText(rect().adjusted(0,0,-52,0),Qt::AlignLeft|Qt::AlignVCenter,
+                   fontMetrics().elidedText(text(),Qt::ElideRight,width()-54));
+        const QRectF track(width()-41,5,37,19);
+        p.setPen(Qt::NoPen);
+        p.setBrush(isChecked()?ink:QColor(underMouse()?"#56565d":"#414148"));
+        p.drawRoundedRect(track,9.5,9.5);
+        p.setBrush(isChecked()?QColor("#111114"):QColor("#efede7"));
+        p.drawEllipse(QPointF(track.x()+9.5+18*position,track.center().y()),6.4,6.4);
+        if (hasFocus()) {
+            p.setBrush(Qt::NoBrush); p.setPen(ink);
+            p.drawRoundedRect(track.adjusted(-2,-2,2,2),12,12);
+        }
+    }
+};
+
+static QIcon swatch(QColor color) {
+    QPixmap dot(32,32);
+    dot.fill(Qt::transparent);
+    QPainter brush(&dot);
+    brush.setRenderHint(QPainter::Antialiasing);
+    brush.setPen(QPen(QColor("#88888e"),1));
+    brush.setBrush(color);
+    brush.drawEllipse(QRectF(3,3,26,26));
+    brush.end();
+    dot.setDevicePixelRatio(2);
+    return QIcon(dot);
+}
+
+class StudioChoice final : public QComboBox {
+public:
+    StudioChoice() {
+        setView(new QListView);
+        setFixedSize(157,34);
+        setCursor(Qt::PointingHandCursor);
+        setIconSize(QSize(16,16));
+        setMaxVisibleItems(9);
+    }
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        QColor edge(property("accent").toString());
+        if (!edge.isValid()) edge=QColor("#dedede");
+        p.setPen(hasFocus()||underMouse()?edge:QColor("#393940"));
+        p.setBrush(QColor("#26262b"));
+        p.drawRoundedRect(rect().adjusted(1,1,-1,-1),5,5);
+        int left=10;
+        const auto icon=itemIcon(currentIndex());
+        if (!icon.isNull()) { icon.paint(&p,8,9,16,16); left=30; }
+        p.setPen(QColor("#eeeae3"));
+        p.drawText(rect().adjusted(left,0,-25,0),Qt::AlignLeft|Qt::AlignVCenter,currentText());
+        const int x=width()-16;
+        p.setPen(QPen(edge,1.6));
+        p.drawLine(x-4,15,x,19); p.drawLine(x,19,x+4,15);
+    }
+    void wheelEvent(QWheelEvent *event) override {
+        if (view()->isVisible()) QComboBox::wheelEvent(event);
+        else event->ignore();
+    }
+};
 
 class TitleBar final : public QFrame {
 protected:
@@ -151,6 +245,11 @@ class Kizami final : public QMainWindow {
     QSlider *inset = nullptr, *opacity = nullptr, *speed = nullptr;
     QComboBox *cursor = nullptr, *tint = nullptr;
     QCheckBox *blink = nullptr, *bold = nullptr, *showStatus = nullptr, *reduced = nullptr;
+    QCheckBox *minimal=nullptr;
+    QLineEdit *hexField=nullptr;
+    QPushButton *pick=nullptr;
+    QWidget *customRow=nullptr;
+    QString customHex="#ff4937";
     QTimer flush;
     QVariantAnimation drawer;
     bool studioOpen = false, loading = false;
@@ -405,6 +504,7 @@ end
         for (int j=0; j<5; ++j) qputenv(names[j], fields[j].toUtf8());
         paletteForRoll(hex);
         stockAccent = hex;
+        if (tint) tint->setItemIcon(0,swatch(QColor(hex)));
         stock->setText("● " + fields[1].toUpper());
         if (studioRoll) studioRoll->setText(stock->text());
         if (changed)
@@ -805,7 +905,11 @@ end
         qputenv("KIZAMI_REDUCED_MOTION", less ? "1" : "0");
         tabs->setSpeed(speed->value());
         fade.setDuration(speed->value()+100);
-        bottom->setVisible(showStatus->isChecked());
+        bar->setVisible(!minimal->isChecked());
+        bottom->setVisible(!minimal->isChecked() && showStatus->isChecked());
+        showStatus->setEnabled(!minimal->isChecked());
+        customRow->setVisible(tint->currentIndex()==7);
+        speed->setEnabled(!less);
         if (less && drawer.state()==QAbstractAnimation::Running)
             drawer.setCurrentTime(drawer.duration());
         fade.stop();
@@ -826,6 +930,8 @@ end
         prefs.setValue("blink",blink->isChecked());
         prefs.setValue("status",showStatus->isChecked());
         prefs.setValue("accent",tint->currentIndex());
+        prefs.setValue("customHex",customHex);
+        prefs.setValue("minimal",minimal->isChecked());
         prefs.setValue("duration",speed->value());
         prefs.setValue("reduced",reduced->isChecked());
         prefs.setValue("history",history->value());
@@ -846,6 +952,9 @@ end
         cursor->setCurrentIndex(qBound(0,value("cursor",0).toInt(),2));
         blink->setChecked(value("blink",true).toBool());
         showStatus->setChecked(value("status",true).toBool());
+        minimal->setChecked(value("minimal",false).toBool());
+        const auto stored=value("customHex",QStringLiteral("#ff4937")).toString();
+        setHex(stored);
         tint->setCurrentIndex(qBound(0,value("accent",0).toInt(),tint->count()-1));
         speed->setValue(value("duration",160).toInt());
         reduced->setChecked(envReduced || value("reduced",false).toBool());
@@ -864,19 +973,46 @@ end
         }
     }
 
+    void setHex(QString code) {
+        code=code.trimmed();
+        if (!code.startsWith('#')) code.prepend('#');
+        if (!QRegularExpression("^#[0-9A-Fa-f]{6}$").match(code).hasMatch()) {
+            hexField->setText(customHex.toUpper());
+            return;
+        }
+        customHex=code.toLower();
+        hexField->setText(customHex.toUpper());
+        const QSignalBlocker guard(tint);
+        tint->setItemData(7,customHex);
+        tint->setItemIcon(7,swatch(QColor(customHex)));
+        pick->setIcon(swatch(QColor(customHex)));
+    }
+
     void styleStudio() {
+        for (auto *item : studio->findChildren<QCheckBox *>()) {
+            item->setProperty("accent",uiColor()); item->update();
+        }
+        for (auto *item : {cursor,tint}) {
+            item->setProperty("accent",uiColor()); item->update();
+        }
         studio->setStyleSheet(QString(R"css(
           QFrame#studio {background:#18181b; border:0; border-left:1px solid #39393e;}
           QWidget {color:#eeeae3; font: 13px "Sans Serif";}
           QScrollArea, QWidget#controls, QLabel, QCheckBox {background:transparent; border:none;}
-          QLabel#heading {font: bold 19px "Sans Serif";}
+          QLabel#heading {font: 18px "DotMatrix Mono"; letter-spacing:1px;}
+          QLineEdit#hex {background:#242427; border:1px solid #424249; padding:6px;
+                         font:14px "Monospace";border-radius:4px;}
+          QLineEdit#hex:focus {border-color:%1;}
+          QComboBox QAbstractItemView::item {padding:6px; min-height:19px;}
+          QComboBox QAbstractItemView::item:selected {background:#414149; color:white;}
+          QSpinBox {padding:5px 2px;}
           QLabel#section {color:%1; font: 12px "DotMatrix Mono"; padding-top:10px;}
           QLabel#quiet {color:#b4b1ac; font-size:12px;}
           QPushButton,QSpinBox,QComboBox {background:#26262b; border:1px solid #393940;
               border-radius:4px; padding:6px 8px; min-height:17px;}
           QComboBox QAbstractItemView {background:#242427; color:#eeeae3; selection-background-color:#47474c;}
           QPushButton:hover,QPushButton:focus,QComboBox:focus,QSpinBox:focus {border-color:%1;}
-          QPushButton#done {background:%1; color:#101012; font-weight:bold;}
+          QPushButton#done {background:%1; color:%2; font-weight:bold;}
           QSlider::groove:horizontal {background:#414148; height:4px; border-radius:2px;}
           QSlider::sub-page:horizontal {background:%1; border-radius:2px;}
           QSlider::handle:horizontal {background:%1; width:12px; margin:-4px 0; border-radius:6px;}
@@ -886,7 +1022,7 @@ end
           QScrollBar:vertical {width:7px; background:#18181b;}
           QScrollBar::handle:vertical {background:#505055; min-height:28px; border-radius:3px;}
           QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
-        )css").arg(uiColor()));
+        )css").arg(uiColor(),QColor(uiColor()).lightnessF()<0.42 ? "#ffffff" : "#101012"));
     }
 
     void createStudio(QWidget *root) {
@@ -899,7 +1035,7 @@ end
         column->setContentsMargins(18,16,14,14);
         column->setSpacing(12);
         auto *head=new QHBoxLayout;
-        auto *title=new QLabel("Appearance Studio");
+        auto *title=new QLabel("APPEARANCE STUDIO");
         title->setObjectName("heading");
         head->addWidget(title,1);
         auto *closeButton=new QPushButton("×");
@@ -945,12 +1081,31 @@ end
             v->setRange(lo,hi);
             v->setSuffix(unit);
             v->setKeyboardTracking(false);
-            field(name,v);
+            v->setButtonSymbols(QAbstractSpinBox::NoButtons);
+            v->setAlignment(Qt::AlignCenter);
+            v->setAccessibleName(name);
+            v->setFixedWidth(hi>100 ? 104 : 68);
+            auto *wrap=new QWidget;
+            auto *group=new QHBoxLayout(wrap);
+            group->setContentsMargins(0,0,0,0);
+            group->setSpacing(3);
+            auto *minus=new QPushButton("−");
+            auto *plus=new QPushButton("+");
+            minus->setAccessibleName("Decrease "+name);
+            plus->setAccessibleName("Increase "+name);
+            for (auto *b : {minus,plus}) {
+                b->setAutoRepeat(true);
+                b->setFixedWidth(30);
+            }
+            connect(minus,&QPushButton::clicked,v,[v]{v->stepDown();});
+            connect(plus,&QPushButton::clicked,v,[v]{v->stepUp();});
+            group->addWidget(minus); group->addWidget(v); group->addWidget(plus);
+            field(name,wrap);
             connect(v,&QSpinBox::valueChanged,this,changed);
             return v;
         };
         auto check=[&](QString name) {
-            auto *v=new QCheckBox(name);
+            auto *v=new StudioSwitch(name);
             list->addWidget(v);
             connect(v,&QCheckBox::toggled,this,changed);
             return v;
@@ -985,7 +1140,7 @@ end
         section("02 / SURFACE");
         inset=slider("Pane padding",1,40," px");
         opacity=slider("Background opacity",40,100,"%");
-        tint=new QComboBox;
+        tint=new StudioChoice;
         tint->addItem("Follow roll",QString());
         tint->addItem("Signal","#ff4937");
         tint->addItem("Phosphor","#76edaf");
@@ -993,20 +1148,48 @@ end
         tint->addItem("Carbon","#dedede");
         tint->addItem("Blueprint","#78caff");
         tint->addItem("Thermal","#ffeccc");
+        tint->addItem("Custom",customHex);
+        tint->setItemIcon(0,swatch(QColor(stockAccent)));
+        for (int i=1;i<tint->count();++i)
+            tint->setItemIcon(i,swatch(QColor(tint->itemData(i).toString())));
         field("Interface accent",tint);
+        customRow=new QWidget;
+        auto *colours=new QHBoxLayout(customRow);
+        colours->setContentsMargins(0,0,0,0);
+        hexField=new QLineEdit;
+        hexField->setObjectName("hex");
+        hexField->setAccessibleName("Custom interface colour, six hex digits");
+        hexField->setMaxLength(7);
+        hexField->setPlaceholderText("#RRGGBB");
+        pick=new QPushButton("Pick colour");
+        colours->addWidget(hexField,1); colours->addWidget(pick);
+        list->addWidget(customRow);
+        connect(hexField,&QLineEdit::editingFinished,this,[this,changed]{
+            const auto before=customHex;
+            setHex(hexField->text());
+            if (before!=customHex) changed();
+        });
+        connect(pick,&QPushButton::clicked,this,[this,changed]{
+            const QColor c=QColorDialog::getColor(QColor(customHex),this,
+                "Kizami · Interface accent",QColorDialog::DontUseNativeDialog);
+            if (c.isValid()) {setHex(c.name()); changed();}
+        });
         connect(tint,&QComboBox::currentIndexChanged,this,changed);
 
         section("03 / CURSOR");
-        cursor=new QComboBox;
+        cursor=new StudioChoice;
         cursor->addItems({"Beam","Block","Underline"});
         field("Shape",cursor);
         connect(cursor,&QComboBox::currentIndexChanged,this,changed);
         blink=check("Blink cursor");
 
         section("04 / WINDOW");
+        minimal=check("Minimal mode   ·   Ctrl+Shift+M");
+        minimal->setToolTip("Hide both bars. Ctrl+Shift+M restores them. Ctrl+, opens Studio.");
         showStatus=check("Show status bar");
         speed=slider("Tab animation",70,400," ms");
         reduced=check("Reduce motion");
+        reduced->setObjectName("motion");
         reduced->setEnabled(!envReduced);
         history=spin("New shell scrollback",500,100000," lines");
         history->setSingleStep(500);
@@ -1029,7 +1212,8 @@ end
         connect(reset,&QPushButton::clicked,this,[this]{flush.stop(); loadStudio(true);});
         connect(closeButton,&QPushButton::clicked,this,[this]{toggleStudio();});
         connect(done,&QPushButton::clicked,this,[this]{toggleStudio();});
-        auto *esc=new QShortcut(QKeySequence(Qt::Key_Escape),this);
+        auto *esc=new QShortcut(QKeySequence(Qt::Key_Escape),studio);
+        esc->setContext(Qt::WidgetWithChildrenShortcut);
         esc->setEnabled(false);
         connect(esc,&QShortcut::activated,this,[this]{if (studioOpen) toggleStudio();});
         escapeStudio=esc;
@@ -1157,6 +1341,7 @@ public:
         key("Ctrl+Shift+V", [this]{ if (current()) current()->pasteClipboard(); });
         createStudio(root);
         key("Ctrl+,", [this]{ toggleStudio(); });
+        key("Ctrl+Shift+M", [this]{ minimal->toggle(); });
         openSession();
         liveTheme();
         auto *timer = new QTimer(this);
