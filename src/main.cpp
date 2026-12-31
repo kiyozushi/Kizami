@@ -1,5 +1,6 @@
-// Kizami 005 — Qt 6 / QTermWidget 6 / Linux / C++17
+// Kizami 006 — Qt 6 / QTermWidget 6 / Linux / C++17
 #include <QtWidgets>
+#include <QScopedValueRollback>
 #include <qtermwidget6/qtermwidget.h>
 
 class TitleBar final : public QFrame {
@@ -86,14 +87,44 @@ public:
     void refreshMarker() { scheduleSync(); }
 };
 
+// Each tab owns a stable, one-child root. Every split below it is binary.
+// Moving an existing pane into a splitter leaves its PTY and scrollback intact.
+struct Pane final : QFrame {
+    QTermWidget *term;
+    Pane() : term(new QTermWidget(0, this)) {
+        setObjectName("pane");
+        auto *box = new QVBoxLayout(this);
+        box->setContentsMargins(0,0,0,0);
+        box->addWidget(term);
+        setMinimumSize(150, 85);
+        setFocusProxy(term);
+    }
+};
+
+struct Session final : QSplitter {
+    QList<Pane *> leaves;
+    Pane *active = nullptr;
+    Session() { setChildrenCollapsible(false); }
+};
+
 class Kizami final : public QMainWindow {
     SessionTabs *tabs = new SessionTabs;
     QStackedWidget *pages = new QStackedWidget;
     QLabel *counter = new QLabel;
     bool closing = false;
 
+    QString accent;
+    bool editing = false;
+
+    Session *page(int i) const {
+        return static_cast<Session *>(pages->widget(i));
+    }
+    Session *selected() const {
+        return static_cast<Session *>(pages->currentWidget());
+    }
     QTermWidget *current() const {
-        return static_cast<QTermWidget *>(pages->currentWidget());
+        auto *s = selected();
+        return s && s->active ? s->active->term : nullptr;
     }
 
     static QString number(int index) {
@@ -123,31 +154,84 @@ class Kizami final : public QMainWindow {
         tabs->setTabToolTip(i, Qt::convertFromPlainText(path));
     }
 
-    void activate(int i) {
-        if (i < 0 || i >= pages->count()) return;
-        pages->setCurrentIndex(i);
-        counter->setText("SESSION " + number(i));
-        current()->setFocus();
+    void refresh(Session *s) {
+        int i = pages->indexOf(s);
+        if (i < 0 || !s->active) return;
+        auto *term = s->active->term;
+        label(i, term->property("folder").toString());
+        for (auto *p : s->leaves) {
+            const QString edge = s->leaves.size() == 1 ? "transparent"
+                : p == s->active ? accent : "#262629";
+            const auto style = "QFrame#pane { border: 1px solid " + edge + "; }";
+            if (p->styleSheet() != style) p->setStyleSheet(style);
+        }
+        if (s == selected()) {
+            QString text = "SESSION " + number(i);
+            if (s->leaves.size() > 1)
+                text += QString("   PANE %1/%2").arg(s->leaves.indexOf(s->active)+1)
+                                               .arg(s->leaves.size());
+            counter->setText(text);
+        }
     }
 
-    // Signal blocking keeps tab and page indices paired during removal.
-    void removeSession(QTermWidget *term) {
-        int i = pages->indexOf(term);
+    void activate(int i) {
+        if (i < 0 || i >= pages->count()) return;
+        QScopedValueRollback<bool> lock(editing, true);
+        pages->setCurrentIndex(i);
+        refresh(page(i));
+        if (current()) current()->setFocus();
+    }
+
+    void cyclePane(int delta) {
+        auto *s = selected();
+        if (!s || s->leaves.isEmpty()) return;
+        int n = s->leaves.size();
+        s->active = s->leaves.at((s->leaves.indexOf(s->active) + delta + n) % n);
+        refresh(s);
+        s->active->term->setFocus();
+    }
+
+    void removeSession(Session *s) {
+        int i = pages->indexOf(s);
         if (closing || i < 0) return;
+        QScopedValueRollback<bool> lock(editing, true);
         {
             QSignalBlocker guard(tabs);
             tabs->removeTab(i);
             tabs->refreshMarker();
-            pages->removeWidget(term);
+            pages->removeWidget(s);
         }
-        term->deleteLater();
-        if (!tabs->count()) {
-            close();
-            return;
-        }
-        for (int j = i; j < pages->count(); ++j)
-            label(j, pages->widget(j)->property("folder").toString());
+        s->deleteLater();
+        if (!tabs->count()) { close(); return; }
+        for (int j = i; j < pages->count(); ++j) refresh(page(j));
         activate(tabs->currentIndex());
+    }
+
+    // Promote the entire surviving subtree, even if it has more splits.
+    void removePane(Session *s, Pane *p) {
+        if (closing || pages->indexOf(s) < 0 || !s->leaves.contains(p)) return;
+        if (s->leaves.size() == 1) { removeSession(s); return; }
+        QScopedValueRollback<bool> lock(editing, true);
+        auto *pair = static_cast<QSplitter *>(p->parentWidget());
+        auto *parent = static_cast<QSplitter *>(pair->parentWidget());
+        const int position = parent->indexOf(pair);
+        auto *other = pair->widget(1 - pair->indexOf(p));
+        const bool refocus = s->active == p;
+        if (refocus) {
+            for (auto *candidate : s->leaves)
+                if (other == candidate || other->isAncestorOf(candidate)) {
+                    s->active = candidate;
+                    break;
+                }
+        }
+        s->leaves.removeOne(p);
+        other->setParent(nullptr);
+        parent->replaceWidget(position, other);
+        other->show();
+        pair->hide();
+        pair->deleteLater();
+        refresh(s);
+        if (s == selected() && refocus) s->active->term->setFocus();
     }
 
     bool confirm(const QString &question) {
@@ -157,9 +241,19 @@ class Kizami final : public QMainWindow {
     }
 
     void requestClose(int i) {
-        QPointer<QTermWidget> term = static_cast<QTermWidget *>(pages->widget(i));
-        if (term && confirm("Close " + tabs->tabText(i) + "?") && term)
-            removeSession(term);
+        if (i < 0 || i >= pages->count()) return;
+        QPointer<Session> s = page(i);
+        if (confirm(QString("Close tab %1 and all its panes?").arg(number(i))) && s)
+            removeSession(s);
+        else if (current()) current()->setFocus();
+    }
+
+    void closeFocused() {
+        QPointer<Session> s = selected();
+        if (!s) return;
+        QPointer<Pane> p = s->active;
+        if (confirm("Close the focused pane?") && s && p) removePane(s, p);
+        if (current()) current()->setFocus();
     }
 
     void closeEvent(QCloseEvent *event) override {
@@ -171,10 +265,12 @@ class Kizami final : public QMainWindow {
         event->accept();
     }
 
-    void openSession() {
+    Pane *makePane(Session *s) {
         QString path = directory(current());
         if (path.isEmpty() || !QDir(path).exists()) path = QDir::homePath();
-        auto *term = new QTermWidget(0, pages);
+        auto *p = new Pane;
+        auto *term = p->term;
+        term->setProperty("folder", path);
         term->setWorkingDirectory(path);
         term->setShellProgram("/usr/bin/fish");
         if (!qEnvironmentVariableIsEmpty("KIZAMI_STARTUP"))
@@ -190,7 +286,55 @@ class Kizami final : public QMainWindow {
         term->setKeyboardCursorShape(Konsole::Emulation::KeyboardCursorShape::IBeamCursor);
         term->setBlinkingCursor(true);
 
-        const int i = pages->addWidget(term);
+        connect(term, &QTermWidget::currentDirectoryChanged, p,
+                [this, s, p](const QString &dir) {
+            if (!QDir::isAbsolutePath(dir)) return;
+            p->term->setProperty("folder", dir);
+            if (s->active == p) label(pages->indexOf(s), dir);
+        });
+        // Queue teardown so the terminal can finish handling its child exit.
+        connect(term, &QTermWidget::finished, p, [this, s, p] {
+            removePane(s, p);
+        }, Qt::QueuedConnection);
+        return p;
+    }
+
+    void splitPane(Qt::Orientation direction) {
+        auto *s = selected();
+        if (!s || !s->active || editing) return;
+        QScopedValueRollback<bool> lock(editing, true);
+        auto *old = s->active;
+        auto *parent = static_cast<QSplitter *>(old->parentWidget());
+        auto *pair = new QSplitter(direction);
+        pair->setChildrenCollapsible(false);
+        pair->setHandleWidth(5);
+        pair->setStyleSheet("QSplitter::handle { background: #2a2a2d; }"
+                            "QSplitter::handle:hover { background: " + accent + "; }");
+        auto *fresh = makePane(s);
+        parent->replaceWidget(parent->indexOf(old), pair);
+        pair->addWidget(old);
+        pair->addWidget(fresh);
+        pair->setStretchFactor(0, 1);
+        pair->setStretchFactor(1, 1);
+        pair->setSizes({1000, 1000});
+        s->leaves.insert(s->leaves.indexOf(old)+1, fresh);
+        s->active = fresh;
+        pair->show();
+        old->show();
+        fresh->show();
+        refresh(s);
+        fresh->term->startShellProgram();
+        fresh->term->setFocus();
+    }
+
+    void openSession() {
+        QScopedValueRollback<bool> lock(editing, true);
+        auto *s = new Session;
+        auto *p = makePane(s);
+        s->active = p;
+        s->leaves.append(p);
+        s->addWidget(p);
+        const int i = pages->addWidget(s);
         tabs->addTab("Terminal");
         auto *dismiss = new QPushButton("×", tabs);
         dismiss->setFixedSize(18, 18);
@@ -201,20 +345,13 @@ class Kizami final : public QMainWindow {
             "QPushButton {background: transparent; color: #a59f97; border: none; font-size: 14px;}"
             "QPushButton:hover {background: #39393c; color: #fff8eb; border-radius: 3px;}");
         tabs->setTabButton(i, QTabBar::RightSide, dismiss);
-        connect(dismiss, &QPushButton::clicked, term, [this, term] {
-            requestClose(pages->indexOf(term));
+        connect(dismiss, &QPushButton::clicked, s, [this, s] {
+            requestClose(pages->indexOf(s));
         });
-        label(i, path);
+        refresh(s);
         tabs->refreshMarker();
-        connect(term, &QTermWidget::currentDirectoryChanged, this,
-                [this, term](const QString &dir) {
-            if (QDir::isAbsolutePath(dir)) label(pages->indexOf(term), dir);
-        });
-        connect(term, &QTermWidget::finished, this, [this, term] {
-            removeSession(term);
-        });
         tabs->setCurrentIndex(i);
-        term->startShellProgram();
+        p->term->startShellProgram();
         activate(i);
     }
 
@@ -223,7 +360,7 @@ public:
         setWindowTitle("Kizami");
         setWindowFlag(Qt::FramelessWindowHint);
         resize(1100, 700);
-        auto accent = qEnvironmentVariable("KOKEI_ACCENT", "dedede");
+        accent = qEnvironmentVariable("KOKEI_ACCENT", "dedede");
         if (!accent.startsWith('#')) accent.prepend('#');
         accent = QColor(accent).isValid() ? QColor(accent).name() : QString("#dedede");
         auto *root = new QWidget;
@@ -279,6 +416,8 @@ public:
             connect(b, &QPushButton::clicked, this, fn);
         };
         button("+", "New tab (Ctrl+Shift+T)", [this]{ openSession(); });
+        button("◫", "Split right (Ctrl+Shift+D)", [this]{ splitPane(Qt::Horizontal); });
+        button("⊟", "Split below (Ctrl+Shift+E)", [this]{ splitPane(Qt::Vertical); });
         row->addStretch();
         row->addWidget(ink("● " + qEnvironmentVariable("KOKEI_STOCK","Carbon").toUpper()));
         button("−", "Minimise", [this]{ showMinimized(); });
@@ -297,7 +436,22 @@ public:
             connect(shortcut, &QShortcut::activated, this, fn);
         };
         key("Ctrl+Shift+T", [this]{ openSession(); });
-        key("Ctrl+Shift+W", [this]{ requestClose(tabs->currentIndex()); });
+        key("Ctrl+Shift+W", [this]{ closeFocused(); });
+        key("Ctrl+Shift+D", [this]{ splitPane(Qt::Horizontal); });
+        key("Ctrl+Shift+E", [this]{ splitPane(Qt::Vertical); });
+        key("Ctrl+Shift+Right", [this]{ cyclePane(1); });
+        key("Ctrl+Shift+Left", [this]{ cyclePane(-1); });
+        connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
+            if (editing || closing || !now) return;
+            auto *s = selected();
+            if (!s) return;
+            for (auto *p : s->leaves) {
+                if (p == now || p->isAncestorOf(now)) {
+                    if (s->active != p) { s->active = p; refresh(s); }
+                    break;
+                }
+            }
+        });
         auto cycle = [this](int step) {
             int n = tabs->count();
             if (n) tabs->setCurrentIndex((tabs->currentIndex()+step+n)%n);
@@ -312,7 +466,10 @@ public:
             auto *term = current();
             if (!term || !isActiveWindow()) return;
             auto dir = directory(term);
-            if (dir != term->property("folder").toString()) label(pages->currentIndex(), dir);
+            if (!dir.isEmpty() && dir != term->property("folder").toString()) {
+                term->setProperty("folder", dir);
+                label(pages->currentIndex(), dir);
+            }
         });
         timer->start(750);
     }
