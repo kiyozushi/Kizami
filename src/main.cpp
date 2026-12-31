@@ -1,4 +1,4 @@
-// Kizami 007d — Qt 6 / QTermWidget 6 / Linux / C++17
+// Kizami 008b — Qt 6 / QTermWidget 6 / Linux / C++17
 #include <QtWidgets>
 #include <QScopedValueRollback>
 #include <signal.h>
@@ -86,6 +86,7 @@ public:
         });
         connect(this, &QTabBar::currentChanged, this, [this](int){ scheduleSync(); });
     }
+    void setSpeed(int ms) { slide.setDuration(ms); }
     void setAccent(const QColor &color) { ink = color; update(); }
     void refreshMarker() { scheduleSync(); }
 };
@@ -94,6 +95,29 @@ public:
 // Moving an existing pane into a splitter leaves its PTY and scrollback intact.
 struct Pane final : QFrame {
     QTermWidget *term;
+    QColor surround, outline;
+
+    // The terminal display paints its own background. Invalidating just the
+    // parent can skip opaque children, leaving stale pixels until new output.
+    void applyOpacity(int percent) {
+        const qreal alpha = qBound(40,percent,100)/100.0;
+        term->setTerminalOpacity(alpha);
+        term->update();
+        const auto children = term->findChildren<QWidget *>();
+        for (auto *w : children) w->update();
+        update();
+    }
+
+    // Paint only the margin so the translucent terminal is not tinted twice.
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setClipRegion(QRegion(rect()).subtracted(QRegion(term->geometry())));
+        painter.fillRect(rect(),surround);
+        if (outline.isValid()) {
+            painter.setPen(outline);
+            painter.drawRect(rect().adjusted(0,0,-1,-1));
+        }
+    }
     Pane() : term(new QTermWidget(0, this)) {
         setObjectName("pane");
         auto *box = new QVBoxLayout(this);
@@ -118,6 +142,24 @@ class Kizami final : public QMainWindow {
 
     QString accent;
     bool editing = false;
+    QSettings prefs{QSettings::IniFormat, QSettings::UserScope, "Kizami", "appearance"};
+    QFrame *studio = nullptr;
+    QLabel *studioRoll = nullptr;
+    QLabel *saved = nullptr;
+    QFontComboBox *family = nullptr;
+    QSpinBox *points = nullptr, *history = nullptr;
+    QSlider *inset = nullptr, *opacity = nullptr, *speed = nullptr;
+    QComboBox *cursor = nullptr, *tint = nullptr;
+    QCheckBox *blink = nullptr, *bold = nullptr, *showStatus = nullptr, *reduced = nullptr;
+    QTimer flush;
+    QVariantAnimation drawer;
+    bool studioOpen = false, loading = false;
+    bool envReduced = qEnvironmentVariableIntValue("KIZAMI_REDUCED_MOTION") != 0;
+    qreal progress = 0;
+    QString stockAccent;
+    QString uiColor() const {
+        return tint && tint->currentIndex()>0 ? tint->currentData().toString() : accent;
+    }
     TitleBar *bar = new TitleBar;
     QFrame *bottom = new QFrame;
     QLabel *stock = nullptr;
@@ -283,6 +325,7 @@ end
             auto *s = page(i);
             for (auto *p : s->leaves) {
                 p->term->setColorScheme(scheme);
+                p->applyOpacity(opacity->value());
                 p->term->update();
             }
             refresh(s);
@@ -318,18 +361,26 @@ end
 
     void paintAccent(const QColor &color) {
         accent = color.name();
-        const auto sheet = chrome.arg(accent);
-        bar->setStyleSheet(sheet);
-        bottom->setStyleSheet(sheet);
-        tabs->setAccent(color);
+        const auto sheet = chrome.arg(uiColor());
+        if (bar->styleSheet()!=sheet) {
+            bar->setStyleSheet(sheet);
+            bottom->setStyleSheet(sheet);
+        }
+        if (studioRoll) studioRoll->setStyleSheet("color: " + uiColor() + ";");
+        tabs->setAccent(QColor(uiColor()));
         if (auto *s = selected()) refresh(s);
     }
 
     void finishTheme() {
+        if (studio && studio->property("tint").toString()!=uiColor()) {
+            studio->setProperty("tint",uiColor());
+            styleStudio();
+        }
         for (int i=0; i<pages->count(); ++i) {
             auto *s = page(i);
-            s->setStyleSheet("QSplitter::handle { background: #2a2a2d; }"
-                              "QSplitter::handle:hover { background: " + accent + "; }");
+            const QString handles="QSplitter::handle { background: #2a2a2d; }"
+                              "QSplitter::handle:hover { background: " + uiColor() + "; }";
+            if (s->styleSheet()!=handles) s->setStyleSheet(handles);
             refresh(s);
         }
     }
@@ -353,7 +404,9 @@ end
                                "KOKEI_INK","KOKEI_BASE"};
         for (int j=0; j<5; ++j) qputenv(names[j], fields[j].toUtf8());
         paletteForRoll(hex);
+        stockAccent = hex;
         stock->setText("● " + fields[1].toUpper());
+        if (studioRoll) studioRoll->setText(stock->text());
         if (changed)
             for (int i=0; i<pages->count(); ++i)
                 for (auto *p : page(i)->leaves) repaintFish(p->term);
@@ -382,7 +435,7 @@ end
         if (root.isEmpty()) return;
         rollScript = QDir(root).filePath("rolls.py");
         if (!QFileInfo(rollScript).isReadable()) return;
-        fade.setDuration(260);
+        fade.setDuration(speed->value() + 100);
         fade.setEasingCurve(QEasingCurve::OutCubic);
         connect(&fade, &QVariantAnimation::valueChanged, this,
                 [this](const QVariant &v){ paintAccent(v.value<QColor>()); });
@@ -484,11 +537,11 @@ end
         label(i, term->property("folder").toString());
         for (auto *p : s->leaves) {
             const QString edge = s->leaves.size() == 1 ? "transparent"
-                : p == s->active ? accent : "#262629";
-            const QString border = s->leaves.size() == 1 ? QString("none") : "1px solid " + edge;
-            const auto style = "QFrame#pane { background-color: " + background +
-                               "; border: " + border + "; }";
-            if (p->styleSheet() != style) p->setStyleSheet(style);
+                : p == s->active ? uiColor() : "#262629";
+            p->surround=QColor(background);
+            p->surround.setAlphaF(opacity->value()/100.0);
+            p->outline=s->leaves.size()>1 ? QColor(edge) : QColor();
+            p->update();
         }
         if (s == selected()) {
             QString text = "SESSION " + number(i);
@@ -505,6 +558,7 @@ end
         pages->setCurrentIndex(i);
         refresh(page(i));
         if (current()) current()->setFocus();
+        for (auto *p : page(i)->leaves) p->applyOpacity(opacity->value());
     }
 
     void cyclePane(int delta) {
@@ -586,6 +640,7 @@ end
             event->ignore();
             return;
         }
+        if (flush.isActive()) { flush.stop(); storeStudio(); }
         closing = true;
         event->accept();
     }
@@ -600,16 +655,11 @@ end
         term->setShellProgram("/usr/bin/fish");
         if (!qEnvironmentVariableIsEmpty("KIZAMI_STARTUP"))
             term->setArgs(QStringList{"--no-config", "-C", "source \"$KIZAMI_STARTUP\" # KIZAMI_LIVE_V1"});
-        QFont font("DotMatrix Mono", 12);
-        font.setStyleHint(QFont::Monospace);
-        font.setFixedPitch(true);
-        term->setTerminalFont(font);
         term->setColorScheme(scheme);
         term->setMargin(0);
         term->setTerminalSizeHint(false);
-        term->setTerminalOpacity(1.0);
-        term->setKeyboardCursorShape(Konsole::Emulation::KeyboardCursorShape::IBeamCursor);
-        term->setBlinkingCursor(true);
+        term->setHistorySize(history->value());
+        appearance(p);
 
         connect(term, &QTermWidget::currentDirectoryChanged, p,
                 [this, s, p](const QString &dir) {
@@ -658,6 +708,7 @@ end
         fresh->show();
         refresh(s);
         fresh->term->startShellProgram();
+        QTimer::singleShot(0, fresh, [this,fresh]{ fresh->applyOpacity(opacity->value()); });
         fresh->term->setFocus();
     }
 
@@ -665,7 +716,7 @@ end
         QScopedValueRollback<bool> lock(editing, true);
         auto *s = new Session;
         s->setStyleSheet("QSplitter::handle { background: #2a2a2d; }"
-                         "QSplitter::handle:hover { background: " + accent + "; }");
+                         "QSplitter::handle:hover { background: " + uiColor() + "; }");
         auto *p = makePane(s);
         s->active = p;
         s->leaves.append(p);
@@ -688,8 +739,310 @@ end
         tabs->refreshMarker();
         tabs->setCurrentIndex(i);
         p->term->startShellProgram();
+        QTimer::singleShot(0, p, [this,p]{ p->applyOpacity(opacity->value()); });
         activate(i);
     }
+
+    // Panel geometry is independent of the terminal layout and PTY size.
+    void positionStudio() {
+        if (!studio) return;
+        const auto area = pages->geometry();
+        const int w = qMin(370, area.width());
+        studio->setGeometry(area.x()+area.width()-qRound(w*progress),area.y(),w,area.height());
+        studio->raise();
+    }
+    bool eventFilter(QObject *object, QEvent *e) override {
+        if (object == pages && (e->type()==QEvent::Resize || e->type()==QEvent::Move))
+            positionStudio();
+        return QMainWindow::eventFilter(object,e);
+    }
+    void toggleStudio() {
+        drawer.stop();
+        studioOpen = !studioOpen;
+        escapeStudio->setEnabled(studioOpen);
+        if (!studioOpen && flush.isActive()) { flush.stop(); storeStudio(); }
+        if (studioOpen) {
+            studio->show();
+            positionStudio();
+            studio->setFocus();
+        } else if (current()) current()->setFocus();
+        const qreal dest = studioOpen ? 1.0 : 0.0;
+        if (reduced->isChecked() || qFuzzyCompare(progress+1,dest+1)) {
+            progress=dest;
+            positionStudio();
+            studio->setVisible(studioOpen);
+            return;
+        }
+        drawer.setDuration(qMax(1,qRound((speed->value()+60)*qAbs(dest-progress))));
+        drawer.setStartValue(progress);
+        drawer.setEndValue(dest);
+        drawer.start();
+    }
+
+    void appearance(Pane *p) {
+        auto *t = p->term;
+        QFont f(family->currentFont().family(),points->value());
+        f.setStyleHint(QFont::Monospace);
+        f.setFixedPitch(true);
+        f.setBold(bold->isChecked());
+        if (t->property("studioFont").toString()!=f.toString()) {
+            t->setTerminalFont(f);
+            t->setProperty("studioFont",f.toString());
+        }
+        const int m = qMax(1,inset->value());
+        p->layout()->setContentsMargins(m,m,m,m);
+        p->applyOpacity(opacity->value());
+        using Shape = Konsole::Emulation::KeyboardCursorShape;
+        t->setKeyboardCursorShape(cursor->currentIndex()==1 ? Shape::BlockCursor :
+                                  cursor->currentIndex()==2 ? Shape::UnderlineCursor : Shape::IBeamCursor);
+        t->setBlinkingCursor(blink->isChecked());
+        t->update();
+    }
+
+    void applyStudio() {
+        if (loading) return;
+        const bool less = reduced->isChecked();
+        qputenv("KIZAMI_REDUCED_MOTION", less ? "1" : "0");
+        tabs->setSpeed(speed->value());
+        fade.setDuration(speed->value()+100);
+        bottom->setVisible(showStatus->isChecked());
+        if (less && drawer.state()==QAbstractAnimation::Running)
+            drawer.setCurrentTime(drawer.duration());
+        fade.stop();
+        paintAccent(QColor(stockAccent));
+        for (int i=0; i<pages->count(); ++i)
+            for (auto *p : page(i)->leaves) appearance(p);
+        finishTheme();
+        positionStudio();
+    }
+
+    void storeStudio() {
+        prefs.setValue("font",family->currentFont().family());
+        prefs.setValue("points",points->value());
+        prefs.setValue("bold",bold->isChecked());
+        prefs.setValue("padding",inset->value());
+        prefs.setValue("opacity",opacity->value());
+        prefs.setValue("cursor",cursor->currentIndex());
+        prefs.setValue("blink",blink->isChecked());
+        prefs.setValue("status",showStatus->isChecked());
+        prefs.setValue("accent",tint->currentIndex());
+        prefs.setValue("duration",speed->value());
+        prefs.setValue("reduced",reduced->isChecked());
+        prefs.setValue("history",history->value());
+        prefs.sync();
+        saved->setText(prefs.status()==QSettings::NoError ? "Saved" : "Save failed");
+    }
+
+    void loadStudio(bool reset) {
+        loading=true;
+        auto value=[this,reset](QString k, QVariant fallback) {
+            return reset ? fallback : prefs.value(k,fallback);
+        };
+        family->setCurrentFont(QFont(value("font",QStringLiteral("DotMatrix Mono")).toString()));
+        points->setValue(value("points",12).toInt());
+        bold->setChecked(value("bold",false).toBool());
+        inset->setValue(value("padding",18).toInt());
+        opacity->setValue(value("opacity",100).toInt());
+        cursor->setCurrentIndex(qBound(0,value("cursor",0).toInt(),2));
+        blink->setChecked(value("blink",true).toBool());
+        showStatus->setChecked(value("status",true).toBool());
+        tint->setCurrentIndex(qBound(0,value("accent",0).toInt(),tint->count()-1));
+        speed->setValue(value("duration",160).toInt());
+        reduced->setChecked(envReduced || value("reduced",false).toBool());
+        history->setValue(value("history",5000).toInt());
+        loading=false;
+        applyStudio();
+        if (reset) {
+            storeStudio();
+        } else {
+            const bool loaded = prefs.contains("font") && prefs.contains("opacity");
+            saved->setText(prefs.status()!=QSettings::NoError ? "Read error" :
+                           loaded ? "Loaded" : "Defaults");
+            saved->setToolTip(QString("At launch: %1, %2 pt, %3% opacity\n%4")
+                .arg(family->currentFont().family()).arg(points->value())
+                .arg(opacity->value()).arg(prefs.fileName()));
+        }
+    }
+
+    void styleStudio() {
+        studio->setStyleSheet(QString(R"css(
+          QFrame#studio {background:#18181b; border:0; border-left:1px solid #39393e;}
+          QWidget {color:#eeeae3; font: 13px "Sans Serif";}
+          QScrollArea, QWidget#controls, QLabel, QCheckBox {background:transparent; border:none;}
+          QLabel#heading {font: bold 19px "Sans Serif";}
+          QLabel#section {color:%1; font: 12px "DotMatrix Mono"; padding-top:10px;}
+          QLabel#quiet {color:#b4b1ac; font-size:12px;}
+          QPushButton,QSpinBox,QComboBox {background:#26262b; border:1px solid #393940;
+              border-radius:4px; padding:6px 8px; min-height:17px;}
+          QComboBox QAbstractItemView {background:#242427; color:#eeeae3; selection-background-color:#47474c;}
+          QPushButton:hover,QPushButton:focus,QComboBox:focus,QSpinBox:focus {border-color:%1;}
+          QPushButton#done {background:%1; color:#101012; font-weight:bold;}
+          QSlider::groove:horizontal {background:#414148; height:4px; border-radius:2px;}
+          QSlider::sub-page:horizontal {background:%1; border-radius:2px;}
+          QSlider::handle:horizontal {background:%1; width:12px; margin:-4px 0; border-radius:6px;}
+          QCheckBox {spacing:9px; min-height:22px;}
+          QCheckBox::indicator {width:14px; height:14px; border:1px solid #77777d; border-radius:3px;}
+          QCheckBox::indicator:checked {background:%1; border-color:%1;}
+          QScrollBar:vertical {width:7px; background:#18181b;}
+          QScrollBar::handle:vertical {background:#505055; min-height:28px; border-radius:3px;}
+          QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
+        )css").arg(uiColor()));
+    }
+
+    void createStudio(QWidget *root) {
+        studio=new QFrame(root);
+        studio->setObjectName("studio");
+        studio->setFocusPolicy(Qt::StrongFocus);
+        studio->hide();
+        pages->installEventFilter(this);
+        auto *column=new QVBoxLayout(studio);
+        column->setContentsMargins(18,16,14,14);
+        column->setSpacing(12);
+        auto *head=new QHBoxLayout;
+        auto *title=new QLabel("Appearance Studio");
+        title->setObjectName("heading");
+        head->addWidget(title,1);
+        auto *closeButton=new QPushButton("×");
+        closeButton->setAccessibleName("Close Appearance Studio");
+        closeButton->setFixedWidth(32);
+        head->addWidget(closeButton);
+        column->addLayout(head);
+        studioRoll=new QLabel(stock->text());
+        studioRoll->setTextFormat(Qt::PlainText);
+        column->addWidget(studioRoll);
+        auto *scroll=new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto *controls=new QWidget;
+        controls->setObjectName("controls");
+        controls->setAutoFillBackground(false);
+        auto *list=new QVBoxLayout(controls);
+        list->setContentsMargins(0,0,10,8);
+        list->setSpacing(9);
+        scroll->setWidget(controls);
+        controls->setAutoFillBackground(false);
+        column->addWidget(scroll,1);
+        auto changed=[this]{
+            if (loading || !saved) return;
+            applyStudio();
+            saved->setText("Saving…");
+            flush.start();
+        };
+        auto section=[list](QString name) {
+            auto *l=new QLabel(name);
+            l->setObjectName("section");
+            list->addWidget(l);
+        };
+        auto field=[list](QString name,QWidget *w) {
+            auto *line=new QHBoxLayout;
+            line->addWidget(new QLabel(name),1);
+            w->setAccessibleName(name);
+            line->addWidget(w);
+            list->addLayout(line);
+        };
+        auto spin=[&](QString name,int lo,int hi,QString unit) {
+            auto *v=new QSpinBox;
+            v->setRange(lo,hi);
+            v->setSuffix(unit);
+            v->setKeyboardTracking(false);
+            field(name,v);
+            connect(v,&QSpinBox::valueChanged,this,changed);
+            return v;
+        };
+        auto check=[&](QString name) {
+            auto *v=new QCheckBox(name);
+            list->addWidget(v);
+            connect(v,&QCheckBox::toggled,this,changed);
+            return v;
+        };
+        auto slider=[&](QString name,int lo,int hi,QString unit) {
+            auto *v=new QSlider(Qt::Horizontal);
+            auto *label=new QLabel;
+            label->setObjectName("quiet");
+            field(name,label);
+            v->setAccessibleName(name);
+            v->setRange(lo,hi);
+            v->setMinimumHeight(18);
+            list->addWidget(v);
+            auto updateLabel=[label,unit](int n){ label->setText(QString::number(n)+unit); };
+            updateLabel(v->value());
+            connect(v,&QSlider::valueChanged,label,updateLabel);
+            connect(v,&QSlider::valueChanged,this,changed);
+            return v;
+        };
+
+        section("01 / TYPE");
+        family=new QFontComboBox;
+        family->setAccessibleName("Terminal font");
+        family->setFontFilters(QFontComboBox::MonospacedFonts);
+        family->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        family->setMinimumContentsLength(12);
+        list->addWidget(family);
+        connect(family,&QFontComboBox::currentFontChanged,this,changed);
+        points=spin("Font size",7,32," pt");
+        bold=check("Bold text");
+
+        section("02 / SURFACE");
+        inset=slider("Pane padding",1,40," px");
+        opacity=slider("Background opacity",40,100,"%");
+        tint=new QComboBox;
+        tint->addItem("Follow roll",QString());
+        tint->addItem("Signal","#ff4937");
+        tint->addItem("Phosphor","#76edaf");
+        tint->addItem("Amber","#ffb345");
+        tint->addItem("Carbon","#dedede");
+        tint->addItem("Blueprint","#78caff");
+        tint->addItem("Thermal","#ffeccc");
+        field("Interface accent",tint);
+        connect(tint,&QComboBox::currentIndexChanged,this,changed);
+
+        section("03 / CURSOR");
+        cursor=new QComboBox;
+        cursor->addItems({"Beam","Block","Underline"});
+        field("Shape",cursor);
+        connect(cursor,&QComboBox::currentIndexChanged,this,changed);
+        blink=check("Blink cursor");
+
+        section("04 / WINDOW");
+        showStatus=check("Show status bar");
+        speed=slider("Tab animation",70,400," ms");
+        reduced=check("Reduce motion");
+        reduced->setEnabled(!envReduced);
+        history=spin("New shell scrollback",500,100000," lines");
+        history->setSingleStep(500);
+        list->addStretch();
+
+        auto *foot=new QHBoxLayout;
+        auto *reset=new QPushButton("Reset defaults");
+        saved=new QLabel("Auto-save");
+        saved->setObjectName("quiet");
+        auto *done=new QPushButton("Done");
+        done->setObjectName("done");
+        foot->addWidget(reset);
+        foot->addStretch();
+        foot->addWidget(saved);
+        foot->addWidget(done);
+        column->addLayout(foot);
+        flush.setSingleShot(true);
+        flush.setInterval(250);
+        connect(&flush,&QTimer::timeout,this,&Kizami::storeStudio);
+        connect(reset,&QPushButton::clicked,this,[this]{flush.stop(); loadStudio(true);});
+        connect(closeButton,&QPushButton::clicked,this,[this]{toggleStudio();});
+        connect(done,&QPushButton::clicked,this,[this]{toggleStudio();});
+        auto *esc=new QShortcut(QKeySequence(Qt::Key_Escape),this);
+        esc->setEnabled(false);
+        connect(esc,&QShortcut::activated,this,[this]{if (studioOpen) toggleStudio();});
+        escapeStudio=esc;
+        drawer.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&drawer,&QVariantAnimation::valueChanged,this,[this](const QVariant &v){
+            progress=v.toReal(); positionStudio();
+        });
+        connect(&drawer,&QVariantAnimation::finished,this,[this]{
+            if (!studioOpen) studio->hide();
+        });
+        loadStudio(false);
+    }
+    QShortcut *escapeStudio = nullptr;
 
 public:
     Kizami() {
@@ -699,6 +1052,8 @@ public:
         accent = qEnvironmentVariable("KOKEI_ACCENT", "dedede");
         if (!accent.startsWith('#')) accent.prepend('#');
         accent = QColor(accent).isValid() ? QColor(accent).name() : QString("#dedede");
+        stockAccent = accent;
+        setAttribute(Qt::WA_TranslucentBackground);
         paletteForRoll(accent);
         prepareStartup();
         pages->setFrameShape(QFrame::NoFrame);
@@ -759,6 +1114,7 @@ public:
         row->addStretch();
         stock = ink("● " + qEnvironmentVariable("KOKEI_STOCK","Carbon").toUpper());
         row->addWidget(stock);
+        button("⚙", "Appearance Studio (Ctrl+,)", [this]{ toggleStudio(); });
         button("−", "Minimise", [this]{ showMinimized(); });
         button("□", "Maximise or restore", [this]{ isMaximized() ? showNormal() : showMaximized(); });
         button("×", "Close window", [this]{ close(); });
@@ -799,6 +1155,8 @@ public:
         key("Ctrl+Shift+Tab", [cycle]{ cycle(-1); });
         key("Ctrl+Shift+C", [this]{ if (current()) current()->copyClipboard(); });
         key("Ctrl+Shift+V", [this]{ if (current()) current()->pasteClipboard(); });
+        createStudio(root);
+        key("Ctrl+,", [this]{ toggleStudio(); });
         openSession();
         liveTheme();
         auto *timer = new QTimer(this);
