@@ -1,5 +1,13 @@
-// Kizami 009 — Qt 6 / QTermWidget 6 / Linux / C++17
+// Kizami 013 — Qt 6 / QTermWidget 6 / Linux / C++17
 #include <QtWidgets>
+#include <pwd.h>
+#include "shell.hpp"
+
+static QString monoFamily(const QString &preferred = QStringLiteral("DotMatrix Mono")) {
+    if (QFontDatabase::families().contains(preferred) && QFontDatabase::isFixedPitch(preferred))
+        return preferred;
+    return QFontInfo(QFontDatabase::systemFont(QFontDatabase::FixedFont)).family();
+}
 #include <QScopedValueRollback>
 #include <signal.h>
 #include <sys/syscall.h>
@@ -42,15 +50,19 @@ public:
         p.setPen(QColor("#eeeae3"));
         p.drawText(rect().adjusted(0,0,-52,0),Qt::AlignLeft|Qt::AlignVCenter,
                    fontMetrics().elidedText(text(),Qt::ElideRight,width()-54));
-        const QRectF track(width()-41,5,37,19);
+        // Reserve four pixels above and below for the antialiased focus ring.
+        const qreal h=qBound(10.0,height()-8.0,19.0);
+        const qreal r=h/2.0;
+        const QRectF track(width()-42,(height()-h)/2.0,37,h);
         p.setPen(Qt::NoPen);
         p.setBrush(isChecked()?ink:QColor(underMouse()?"#56565d":"#414148"));
-        p.drawRoundedRect(track,9.5,9.5);
+        p.drawRoundedRect(track,r,r);
         p.setBrush(isChecked()?QColor("#111114"):QColor("#efede7"));
-        p.drawEllipse(QPointF(track.x()+9.5+18*position,track.center().y()),6.4,6.4);
+        const qreal knob=r*0.675;
+        p.drawEllipse(QPointF(track.x()+r+(track.width()-h)*position,track.center().y()),knob,knob);
         if (hasFocus()) {
             p.setBrush(Qt::NoBrush); p.setPen(ink);
-            p.drawRoundedRect(track.adjusted(-2,-2,2,2),12,12);
+            p.drawRoundedRect(track.adjusted(-2,-2,2,2),r+2,r+2);
         }
     }
 };
@@ -68,6 +80,46 @@ static QIcon swatch(QColor color) {
     return QIcon(dot);
 }
 
+// Keep one frame and chevron for both editable and fixed choices.
+static void paintSelector(QPainter &p, QComboBox *box) {
+    p.setRenderHint(QPainter::Antialiasing);
+    QColor edge(box->property("accent").toString());
+    if (!edge.isValid()) edge=QColor("#dedede");
+    const bool focus=box->hasFocus() || box->underMouse() ||
+                     (box->lineEdit() && box->lineEdit()->hasFocus());
+    p.setPen(focus ? edge : QColor("#393940"));
+    p.setBrush(QColor("#26262b"));
+    p.drawRoundedRect(QRectF(box->rect()).adjusted(1,1,-1,-1),5,5);
+    const int x=box->width()-16, y=box->height()/2;
+    p.setPen(QPen(edge,1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+    p.drawLine(x-4,y-2,x,y+2);
+    p.drawLine(x,y+2,x+4,y-2);
+}
+
+class StudioFontChoice final : public QFontComboBox {
+public:
+    StudioFontChoice() {
+        setObjectName("fontChoice");
+        setEditable(true);
+        setFixedHeight(34);
+        setMaxVisibleItems(9);
+        setCursor(Qt::PointingHandCursor);
+        lineEdit()->setFrame(false);
+        lineEdit()->setCursor(Qt::IBeamCursor);
+        lineEdit()->setTextMargins(0,0,0,0);
+    }
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        paintSelector(painter,this);
+        // The real child editor still handles text, caret and completion.
+    }
+    void wheelEvent(QWheelEvent *event) override {
+        if (view()->isVisible()) QFontComboBox::wheelEvent(event);
+        else event->ignore();
+    }
+};
+
 class StudioChoice final : public QComboBox {
 public:
     StudioChoice() {
@@ -80,19 +132,12 @@ public:
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        QColor edge(property("accent").toString());
-        if (!edge.isValid()) edge=QColor("#dedede");
-        p.setPen(hasFocus()||underMouse()?edge:QColor("#393940"));
-        p.setBrush(QColor("#26262b"));
-        p.drawRoundedRect(rect().adjusted(1,1,-1,-1),5,5);
+        paintSelector(p,this);
         int left=10;
         const auto icon=itemIcon(currentIndex());
         if (!icon.isNull()) { icon.paint(&p,8,9,16,16); left=30; }
         p.setPen(QColor("#eeeae3"));
         p.drawText(rect().adjusted(left,0,-25,0),Qt::AlignLeft|Qt::AlignVCenter,currentText());
-        const int x=width()-16;
-        p.setPen(QPen(edge,1.6));
-        p.drawLine(x-4,15,x,19); p.drawLine(x,19,x+4,15);
     }
     void wheelEvent(QWheelEvent *event) override {
         if (view()->isVisible()) QComboBox::wheelEvent(event);
@@ -191,18 +236,28 @@ struct Pane final : QFrame {
     QTermWidget *term;
     QColor surround, outline;
 
-    // The terminal display paints its own background. Invalidating just the
-    // parent can skip opaque children, leaving stale pixels until new output.
+    // QTermWidget compares cell backgrounds with Window before applying
+    // opacity. Keep Window opaque RGB and pass alpha separately.
+    QPointer<QWidget> display;
+    void syncBackground() {
+        if (!display || !surround.isValid()) return;
+        QColor base = surround;
+        base.setAlpha(255);
+        auto pal = display->palette();
+        if (pal.color(QPalette::Window) != base) {
+            pal.setColor(QPalette::Window, base);
+            display->setPalette(pal);
+        }
+    }
     void applyOpacity(int percent) {
-        const qreal alpha = qBound(40,percent,100)/100.0;
-        term->setTerminalOpacity(alpha);
+        term->setTerminalOpacity(qBound(40,percent,100)/100.0);
+        syncBackground();
+        if (display) display->update();
         term->update();
-        const auto children = term->findChildren<QWidget *>();
-        for (auto *w : children) w->update();
         update();
     }
 
-    // Paint only the margin so the translucent terminal is not tinted twice.
+    // The display draws the centre. Only paint padding and the split outline.
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.setClipRegion(QRegion(rect()).subtracted(QRegion(term->geometry())));
@@ -212,8 +267,92 @@ struct Pane final : QFrame {
             painter.drawRect(rect().adjusted(0,0,-1,-1));
         }
     }
+    QPointer<QScrollBar> scroll;
+    QTimer settle;
+    bool followOutput=true;
+    const bool traceScroll=qEnvironmentVariableIsSet("KIZAMI_TRACE_SCROLL");
+
+    bool eventFilter(QObject *obj,QEvent *event) override {
+        if (obj == display && event->type()==QEvent::Wheel) {
+            const auto *wheel=static_cast<QWheelEvent *>(event);
+            if (wheel->angleDelta().y()>0 || wheel->pixelDelta().y()>0)
+                followOutput=false;
+        } else if (obj == display && event->type()==QEvent::KeyPress) {
+            const auto *key=static_cast<QKeyEvent *>(event);
+            if (key->modifiers() & Qt::ShiftModifier) {
+                if (key->key()==Qt::Key_PageUp || key->key()==Qt::Key_Home
+                    || key->key()==Qt::Key_Up) followOutput=false;
+                if (key->key()==Qt::Key_End) followOutput=true;
+            }
+        }
+        return QFrame::eventFilter(obj,event);
+    }
+
+    void followTail() {
+        if (!followOutput || !display || !scroll || scroll->isSliderDown()) return;
+        for (auto *edit : term->findChildren<QLineEdit *>())
+            if (edit->isVisibleTo(term)) return;
+        if (!term->selectedText().isEmpty()) return;
+        const int before=scroll->value();
+        // scrollToEnd moves the screen window but may leave the cached
+        // character image unchanged. Fetch it again after a correction.
+        if (before!=scroll->maximum()) {
+            scroll->setValue(scroll->maximum());
+            term->scrollToEnd();
+            if (display->metaObject()->indexOfSlot("updateImage()")>=0)
+                QMetaObject::invokeMethod(display,"updateImage",Qt::DirectConnection);
+        }
+        display->update();
+        if (traceScroll)
+            qInfo()<<"013c follow"<<before<<"->"<<scroll->value()<<"max"<<scroll->maximum();
+    }
+
     Pane() : term(new QTermWidget(0, this)) {
         setObjectName("pane");
+        for (auto *child : term->findChildren<QWidget *>()) {
+            if (child->inherits("Konsole::TerminalDisplay")) {
+                display = child;
+                break;
+            }
+        }
+        // Coalesce PTY bursts per pane. A command may finish after the
+        // scrollbar range has stopped changing, including at the history cap.
+        if (display) {
+            scroll = display->findChild<QScrollBar *>();
+            display->installEventFilter(this);
+        }
+        if (scroll) {
+            // Screen updates can lag the PTY signal, particularly on the
+            // first overflow. Recheck once the display publishes its range.
+            connect(scroll, &QScrollBar::rangeChanged, this, [this](int,int) {
+                if (followOutput) settle.start(0);
+            });
+            connect(scroll, &QScrollBar::actionTriggered, this, [this](int) {
+                followOutput = scroll->sliderPosition() == scroll->maximum();
+            });
+            connect(scroll, &QScrollBar::sliderPressed, this, [this]{ followOutput=false; });
+            connect(scroll, &QScrollBar::sliderReleased, this, [this]{
+                followOutput=scroll->sliderPosition()==scroll->maximum();
+            });
+            connect(scroll, &QScrollBar::valueChanged, this, [this](int n){
+                if (n == scroll->maximum()) followOutput=true;
+            });
+        }
+        settle.setSingleShot(true);
+        connect(&settle, &QTimer::timeout, this, &Pane::followTail);
+        connect(term, &QTermWidget::receivedData, this, [this](const QString &){
+            if (followOutput && !settle.isActive()) settle.start(45);
+        });
+        connect(term, &QTermWidget::termKeyPressed, this, [this](QKeyEvent *key) {
+            if (!key) return;
+            if (key->key()==Qt::Key_Return || key->key()==Qt::Key_Enter
+                || (key->key()==Qt::Key_J && key->modifiers()==Qt::ControlModifier)
+                || (!key->key() && (key->text().endsWith('\r') || key->text().endsWith('\n')))) {
+                followOutput=true;
+                term->scrollToEnd();
+                settle.start(45);
+            }
+        });
         auto *box = new QVBoxLayout(this);
         box->setContentsMargins(18,18,18,18);
         box->addWidget(term);
@@ -244,8 +383,13 @@ class Kizami final : public QMainWindow {
     QSpinBox *points = nullptr, *history = nullptr;
     QSlider *inset = nullptr, *opacity = nullptr, *speed = nullptr;
     QComboBox *cursor = nullptr, *tint = nullptr;
+    QCheckBox *ligatures = nullptr;
     QCheckBox *blink = nullptr, *bold = nullptr, *showStatus = nullptr, *reduced = nullptr;
     QCheckBox *minimal=nullptr;
+    QCheckBox *askBeforeClose=nullptr;
+    QCheckBox *askBeforePaste=nullptr;
+    QPointer<QDialog> pendingClose;
+    bool approvedWindowClose=false;
     QLineEdit *hexField=nullptr;
     QPushButton *pick=nullptr;
     QWidget *customRow=nullptr;
@@ -336,64 +480,34 @@ class Kizami final : public QMainWindow {
         return qputenv("KIZAMI_FETCH",QFile::encodeName(out.fileName()));
     }
 
-    // Keep the live banner in ANSI bright blue (94), so existing cells can
-    // follow a new palette without rewriting scrollback or sending input.
+    QString shellPath;
+    QString initialDirectory;
+    QStringList initialCommand;
+    bool firstPane=true;
+    QString startupFile;
     void prepareStartup() {
-        if (scheme == "Linux" || !scratch.isValid()) return;
-        const auto source = qEnvironmentVariable("KIZAMI_STARTUP");
-        if (source.isEmpty()) return;
-        QFile script(source);
+        if (qEnvironmentVariableIsEmpty("KOKEI_ROOT") ||
+            QFileInfo(shellPath).fileName()!="fish" || !scratch.isValid()) return;
+        QFile script(":/branding/kokei.fish");
         if (!script.open(QIODevice::ReadOnly)) return;
-        auto text = script.readAll();
-        const auto start = text.indexOf("function kokei_fetch");
-        if (start < 0) return;
-        const auto end = text.indexOf("\nend",start);
-        if (end < 0) return;
-        auto body = text.mid(start,end-start);
-        if (!body.contains("--logo-color-1") || !body.contains("--color-keys")) return;
-        body.replace("set_color \"$KOKEI_ACCENT\"", "printf '\\e[94m'");
-        body.replace("\"#$KOKEI_ACCENT\"", "'94'");
-        body.replace("'38;5;241'", "'94'");
-        body.replace("38;5;241m","94m");
-        if (!body.contains("'94'")) {
-            qWarning() << "Unrecognised Fastfetch options, retaining original script";
-            return;
+        const auto text=script.readAll();
+        QSaveFile out(scratch.filePath("kokei.fish"));
+        if (out.open(QIODevice::WriteOnly) && out.write(text)==text.size() && out.commit()) {
+            startupFile=out.fileName();
+            qputenv("KIZAMI_STARTUP",QFile::encodeName(startupFile));
+            prepareFetch();
         }
-        // The original command remains available if the title override fails.
-        const QByteArray configPath="$KOKEI_ROOT/terminal/fetch.jsonc";
-        if (body.contains(configPath) && prepareFetch()) {
-            body.replace(configPath,"$KIZAMI_FETCH");
-            body.replace("fastfetch ", "__kizami_fetch_live ");
-            const QByteArray helper=R"FISH(function __kizami_fetch_live
-    command fastfetch $argv
-    or begin
-        for n in (seq (count $argv))
-            if test "$argv[$n]" = "$KIZAMI_FETCH"
-                set argv[$n] "$KOKEI_ROOT/terminal/fetch.jsonc"
-            end
-        end
-        command fastfetch $argv
-    end
-end
-)FISH";
-            body.prepend(helper);
-        }
-        text.replace(start,end-start,body);
-        QSaveFile out(scratch.filePath("kizami-live.fish"));
-        if (out.open(QIODevice::WriteOnly) && out.write(text)==text.size() && out.commit())
-            qputenv("KIZAMI_STARTUP", QFile::encodeName(out.fileName()));
     }
 
     void paletteForRoll(const QString &highlight) {
-        if (!scratch.isValid() || qEnvironmentVariableIsEmpty("KOKEI_ROOT")) return;
+        if (!scratch.isValid()) return;
         auto rgb = [](const QColor &c) {
             return QString("%1,%2,%3").arg(c.red()).arg(c.green()).arg(c.blue());
         };
         QColor base(qEnvironmentVariable("KOKEI_BASE", "#101012"));
         QColor ink(qEnvironmentVariable("KOKEI_INK", "#fff8eb"));
         if (!base.isValid() || !ink.isValid()) return;
-        background = base.name();
-        const auto id = (highlight + background + ink.name()).remove('#');
+        const auto id = (highlight + base.name() + ink.name()).remove('#');
         const auto path = scratch.filePath("Kizami-" + id + ".colorscheme");
         if (!QFileInfo::exists(path)) {
             QString data = "[General]\nDescription=Kizami-" + id + "\nOpacity=1\n";
@@ -407,7 +521,7 @@ end
             const QStringList normal{"#19191a","#aa0000","#00aa00","#aa5500",
                                      "#5555ff","#aa00aa","#00aaaa",ink.name()};
             const QStringList bright{"#a59f97","#ff5555","#55ff55","#ffff55",
-                                     highlight,"#ff55ff","#55ffff","#ffffff"};
+                                     (qEnvironmentVariableIsEmpty("KOKEI_ROOT") ? QStringLiteral("#78caff") : highlight),"#ff55ff","#55ffff","#ffffff"};
             for (int i=0; i<8; ++i) {
                 const auto key = "Color" + QString::number(i);
                 add(key,QColor(normal[i]));
@@ -419,10 +533,13 @@ end
                 !file.commit()) return;
         }
         if (scheme == path) return;
+        background = base.name();
         scheme = path;
         for (int i=0; i<pages->count(); ++i) {
             auto *s = page(i);
             for (auto *p : s->leaves) {
+                p->surround = base;
+                p->surround.setAlphaF(opacity->value()/100.0);
                 p->term->setColorScheme(scheme);
                 p->applyOpacity(opacity->value());
                 p->term->update();
@@ -433,7 +550,8 @@ end
 
     // rolls.py's pkill is specific to Kitty's argv. Address only the Fish
     // child of each of our own terminals. Never signal a default handler.
-    static void repaintFish(QTermWidget *term) {
+    void repaintFish(QTermWidget *term) {
+        if (startupFile.isEmpty()) return;
 #if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
         const int pid = term->getShellPID();
         if (pid <= 1) return;
@@ -441,7 +559,7 @@ end
         if (fd < 0) return;
         const QString base = QString("/proc/%1/").arg(pid);
         QFile args(base + "cmdline"), status(base + "status");
-        if (QFileInfo(base + "exe").symLinkTarget() == "/usr/bin/fish" &&
+        if (QFileInfo(base + "exe").symLinkTarget() == QFileInfo(shellPath).canonicalFilePath() &&
             args.open(QIODevice::ReadOnly) && status.open(QIODevice::ReadOnly) &&
             args.readAll().contains("KIZAMI_LIVE_V1")) {
             for (const auto &line : status.readAll().split('\n')) {
@@ -470,6 +588,16 @@ end
         if (auto *s = selected()) refresh(s);
     }
 
+    // A stylesheet on a splitter also repolishes every terminal below it.
+    void styleHandles(QSplitter *split) {
+        const auto css = QString("QSplitterHandle { background:#2a2a2d; }"
+                                 "QSplitterHandle:hover { background:%1; }").arg(uiColor());
+        for (int i=1; i<split->count(); ++i) {
+            auto *handle=split->handle(i);
+            if (handle && handle->styleSheet()!=css) handle->setStyleSheet(css);
+        }
+    }
+
     void finishTheme() {
         if (studio && studio->property("tint").toString()!=uiColor()) {
             studio->setProperty("tint",uiColor());
@@ -477,9 +605,11 @@ end
         }
         for (int i=0; i<pages->count(); ++i) {
             auto *s = page(i);
-            const QString handles="QSplitter::handle { background: #2a2a2d; }"
-                              "QSplitter::handle:hover { background: " + uiColor() + "; }";
-            if (s->styleSheet()!=handles) s->setStyleSheet(handles);
+            for (auto *split : s->findChildren<QSplitter *>()) styleHandles(split);
+            for (auto *p : s->leaves) {
+                styleSearch(p);
+                p->applyOpacity(opacity->value());
+            }
             refresh(s);
         }
     }
@@ -494,7 +624,8 @@ end
         const QString hex = "#" + fields[2];
         if (!rgb.match(hex).hasMatch() || !rgb.match(fields[3]).hasMatch() ||
             !rgb.match(fields[4]).hasMatch()) return;
-        const bool changed = !previous.isEmpty() ||
+        const bool firstRoll = previous.isEmpty();
+        const bool changed = !firstRoll ||
             fields[1]!=qEnvironmentVariable("KOKEI_STOCK") || hex.toLower()!=accent ||
             fields[3]!=qEnvironmentVariable("KOKEI_INK") ||
             fields[4]!=qEnvironmentVariable("KOKEI_BASE");
@@ -512,7 +643,7 @@ end
                 for (auto *p : page(i)->leaves) repaintFish(p->term);
         fade.stop();
         QColor next(hex);
-        if (next == QColor(accent) || qEnvironmentVariableIntValue("KIZAMI_REDUCED_MOTION")) {
+        if (firstRoll || next == QColor(accent) || qEnvironmentVariableIntValue("KIZAMI_REDUCED_MOTION")) {
             paintAccent(next);
             finishTheme();
         } else {
@@ -522,11 +653,30 @@ end
         }
     }
 
+    // Initialise the palette before a terminal or visible window exists.
+    // The normal watcher retries after startup if the first read fails.
+    void initialRoll() {
+        const QString root=qEnvironmentVariable("KOKEI_ROOT");
+        if (root.isEmpty()) return;
+        QProcess first;
+        first.start(QStandardPaths::findExecutable("python3"),
+                    QStringList{QDir(root).filePath("rolls.py"), "env"});
+        if (!first.waitForFinished(1200)) {
+            first.kill();
+            first.waitForFinished(150);
+            return;
+        }
+        if (first.exitStatus()!=QProcess::NormalExit || first.exitCode()!=0) return;
+        auto data=QString::fromUtf8(first.readAllStandardOutput());
+        if (data.endsWith('\n')) data.chop(1);
+        acceptRoll(data.split('\n'));
+    }
+
     void readRoll() {
         if (closing) return;
         if (reader.state()!=QProcess::NotRunning) { again=true; return; }
         again=false;
-        reader.start("/usr/bin/python3", QStringList{rollScript, "env"});
+        reader.start(QStandardPaths::findExecutable("python3"), QStringList{rollScript, "env"});
     }
 
     void liveTheme() {
@@ -713,48 +863,137 @@ end
         if (s == selected() && refocus) s->active->term->setFocus();
     }
 
-    bool confirm(const QString &question) {
-        return QMessageBox::question(this, "Kizami", question +
-            "\nRunning commands may stop.", QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::No) == QMessageBox::Yes;
+    // Use a single non-blocking, window-modal card. Keep the original
+    // target even if a shell exits or a tab is renumbered while it is open.
+    template<class Action>
+    void confirmClose(const QString &question, const QString &actionText,
+                      const QString &message, QWidget *target, Action proceed) {
+        if (closing) return;
+        if (pendingClose) { pendingClose->raise(); pendingClose->activateWindow(); return; }
+        if (!askBeforeClose->isChecked()) { proceed(); return; }
+
+        auto *dialog=new QDialog(this, Qt::Dialog | Qt::FramelessWindowHint);
+        pendingClose=dialog;
+        dialog->setObjectName("closeCard");
+        dialog->setWindowTitle(question);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setFixedWidth(396);
+        auto *box=new QVBoxLayout(dialog);
+        box->setContentsMargins(21,19,21,18);
+        box->setSpacing(11);
+        auto *tag=new QLabel("K I Z A M I    /    SESSION",dialog);
+        tag->setObjectName("tag");
+        auto *heading=new QLabel(question,dialog);
+        heading->setObjectName("heading");
+        heading->setWordWrap(true);
+        auto *detail=new QLabel(message,dialog);
+        detail->setWordWrap(true);
+        auto *skip=new StudioSwitch("Don't ask again");
+        skip->setToolTip("Applies to windows, tabs and panes. Change it in Appearance Studio.");
+        box->addWidget(tag);
+        box->addWidget(heading);
+        box->addWidget(detail);
+        box->addWidget(skip);
+        auto *buttons=new QHBoxLayout;
+        auto *cancel=new QPushButton("Cancel",dialog);
+        auto *accept=new QPushButton(actionText,dialog);
+        accept->setObjectName("accept");
+        accept->setAutoDefault(false);
+        cancel->setDefault(true);
+        buttons->addStretch();
+        buttons->addWidget(cancel);
+        buttons->addWidget(accept);
+        box->addLayout(buttons);
+
+        QColor ink(uiColor());
+        if (ink.lightnessF()<0.39) ink=QColor("#dedede");
+        skip->setProperty("accent",ink.name());
+        dialog->setStyleSheet(QString(R"card(
+            QDialog#closeCard { background:#18181b; border:1px solid #424247; }
+            QLabel, QCheckBox, QPushButton { font:13px "Sans Serif"; color:#c9c7c2; }
+            QLabel#tag { font:12px "DotMatrix Mono"; color:%1; }
+            QLabel#heading { font:bold 18px "Sans Serif"; color:#fff8eb; }
+            QPushButton { padding:7px 14px; background:#29292e; border-radius:4px;
+                          border:1px solid #494950; color:#fff8eb; }
+            QPushButton:hover, QPushButton:focus { border-color:%1; }
+            QPushButton#accept { background:%1; color:#101012; font-weight:bold; }
+            QPushButton#accept:focus, QPushButton#accept:hover { border-color:white; }
+        )card").arg(ink.name()));
+        connect(cancel,&QPushButton::clicked,dialog,&QDialog::reject);
+        connect(accept,&QPushButton::clicked,dialog,&QDialog::accept);
+        if (target!=this) connect(target,&QObject::destroyed,dialog,&QDialog::reject);
+        connect(dialog,&QDialog::finished,this,[this,dialog,skip,proceed](int result){
+            if (pendingClose!=dialog) return;
+            pendingClose=nullptr;
+            if (closing) return;
+            if (result==QDialog::Accepted) {
+                if (skip->isChecked()) {
+                    QSignalBlocker guard(askBeforeClose);
+                    askBeforeClose->setChecked(false);
+                    flush.stop();
+                    storeStudio();
+                }
+                proceed();
+            }
+            if (!closing && !studioOpen && current()) current()->setFocus();
+        });
+        dialog->open();
+        cancel->setFocus();
     }
 
     void requestClose(int i) {
-        if (i < 0 || i >= pages->count()) return;
-        QPointer<Session> s = page(i);
-        if (confirm(QString("Close tab %1 and all its panes?").arg(number(i))) && s)
-            removeSession(s);
-        else if (current()) current()->setFocus();
+        if (i<0 || i>=pages->count()) return;
+        QPointer<Session> s=page(i);
+        const auto count=s->leaves.size();
+        confirmClose(QString("Close tab %1?").arg(number(i)), "Close tab",
+            count==1 ? QString("Running commands in this tab may stop.")
+                     : QString("All %1 panes in this tab will close. Running commands may stop.").arg(count),
+            s.data(),[this,s]{ if (s) removeSession(s.data()); });
     }
 
     void closeFocused() {
-        QPointer<Session> s = selected();
-        if (!s) return;
-        QPointer<Pane> p = s->active;
-        if (confirm("Close the focused pane?") && s && p) removePane(s, p);
-        if (current()) current()->setFocus();
+        QPointer<Session> s=selected();
+        if (!s || !s->active) return;
+        QPointer<Pane> p=s->active;
+        const bool last=s->leaves.size()==1;
+        const bool only=last && pages->count()==1;
+        confirmClose(only ? "Close Kizami?" : last ? "Close this tab?" : "Close this pane?",
+                     only ? "Close window" : last ? "Close tab" : "Close pane",
+                     "Running commands in this pane may stop.",p.data(),
+                     [this,s,p]{ if (s && p) removePane(s.data(),p.data()); });
     }
 
     void closeEvent(QCloseEvent *event) override {
-        if (pages->count() && !confirm("Close all terminal sessions?")) {
+        if (!approvedWindowClose && pages->count() && askBeforeClose->isChecked()) {
             event->ignore();
+            int count=0;
+            for (int i=0;i<pages->count();++i) count+=page(i)->leaves.size();
+            confirmClose("Close Kizami?", "Close window",
+                count==1 ? QString("Running commands in this window may stop.")
+                         : QString("All %1 terminal sessions will close. Running commands may stop.").arg(count),
+                this,[this]{ approvedWindowClose=true; close(); });
             return;
         }
+        closing=true;
+        if (pendingClose) pendingClose->reject();
         if (flush.isActive()) { flush.stop(); storeStudio(); }
-        closing = true;
         event->accept();
     }
 
     Pane *makePane(Session *s) {
-        QString path = directory(current());
+        QString path = firstPane && !initialDirectory.isEmpty() ? initialDirectory : directory(current());
+        const bool commandPane=firstPane && !initialCommand.isEmpty();
+        firstPane=false;
         if (path.isEmpty() || !QDir(path).exists()) path = QDir::homePath();
         auto *p = new Pane;
         auto *term = p->term;
         term->setProperty("folder", path);
         term->setWorkingDirectory(path);
-        term->setShellProgram("/usr/bin/fish");
-        if (!qEnvironmentVariableIsEmpty("KIZAMI_STARTUP"))
+        term->setShellProgram(commandPane ? initialCommand.first() : shellPath);
+        if (commandPane) term->setArgs(initialCommand.mid(1));
+        else if (!startupFile.isEmpty())
             term->setArgs(QStringList{"--no-config", "-C", "source \"$KIZAMI_STARTUP\" # KIZAMI_LIVE_V1"});
+        p->surround=QColor(background);
         term->setColorScheme(scheme);
         term->setMargin(0);
         term->setTerminalSizeHint(false);
@@ -798,6 +1037,7 @@ end
         parent->replaceWidget(parent->indexOf(old), pair);
         pair->addWidget(old);
         pair->addWidget(fresh);
+        styleHandles(pair);
         pair->setStretchFactor(0, 1);
         pair->setStretchFactor(1, 1);
         pair->setSizes({1000, 1000});
@@ -815,8 +1055,6 @@ end
     void openSession() {
         QScopedValueRollback<bool> lock(editing, true);
         auto *s = new Session;
-        s->setStyleSheet("QSplitter::handle { background: #2a2a2d; }"
-                         "QSplitter::handle:hover { background: " + uiColor() + "; }");
         auto *p = makePane(s);
         s->active = p;
         s->leaves.append(p);
@@ -851,7 +1089,154 @@ end
         studio->setGeometry(area.x()+area.width()-qRound(w*progress),area.y(),w,area.height());
         studio->raise();
     }
+    // Extend the existing Qt prompt so the terminal keeps its original
+    // clipboard snapshot, preview, input handling and bracketed paste rules.
+    void setupPastePrompt(QMessageBox *box) {
+        if (!box || box->checkBox() || !box->button(QMessageBox::Yes)
+            || !box->button(QMessageBox::No)) return;
+        const auto title=box->windowTitle();
+        if (title!="Paste multiline text" &&
+            title!=QCoreApplication::translate("Konsole::TerminalDisplay","Paste multiline text") &&
+            title!=QCoreApplication::translate("TerminalDisplay","Paste multiline text")) return;
+        auto *skip=new QCheckBox("Don’t show again",box);
+        skip->setToolTip("Restore in Appearance Studio → Window → Confirm multiline paste.");
+        box->setCheckBox(skip);
+        connect(box,&QDialog::finished,this,[this,skip](int result) {
+            if (result!=QMessageBox::Yes || !skip->isChecked()) return;
+            QSignalBlocker guard(askBeforePaste);
+            askBeforePaste->setChecked(false);
+            for (int i=0;i<pages->count();++i)
+                for (auto *pane : page(i)->leaves)
+                    pane->term->setConfirmMultilinePaste(false);
+            flush.stop();
+            storeStudio();
+        });
+    }
+
+    void zoomPane(Pane *p, int step) {
+        if (!p) return;
+        const int base=points->value();
+        const int old=qBound(7,base+p->term->property("zoomOffset").toInt(),32);
+        p->term->setProperty("zoomOffset",step ? qBound(7,old+step,32)-base : 0);
+        appearance(p);
+    }
+    void zoomFocused(int step) {
+        auto *s=selected();
+        if (s) zoomPane(s->active,step);
+    }
+    QString menuTheme() const {
+        return QString(R"css(
+            QMenu { background:#18181b; color:#eeeae3; border:1px solid #393940;
+                    padding:5px; font:13px "DotMatrix Mono"; }
+            QMenu::item { padding:7px 24px 7px 12px; }
+            QMenu::item:selected { background:#303036; color:%1; }
+            QMenu::item:disabled { color:#77777d; }
+            QMenu::separator { height:1px; background:#393940; margin:4px 6px; }
+        )css").arg(uiColor());
+    }
+    void styleSearch(Pane *p) {
+        // Scope the stylesheet to the search container, not the terminal display.
+        for (auto *field : p->term->findChildren<QLineEdit *>()) {
+            auto *panel=field->parentWidget();
+            if (!panel || panel==p->term) continue;
+            // The generated form can be nested inside the actual SearchBar.
+            // Style that outer widget, never the QTermWidget or its display.
+            for (auto *ancestor=panel->parentWidget(); ancestor && ancestor!=p->term;
+                 ancestor=ancestor->parentWidget()) {
+                if (QString::fromLatin1(ancestor->metaObject()->className()).contains("SearchBar",Qt::CaseInsensitive)) {
+                    panel=ancestor;
+                    break;
+                }
+            }
+            panel->setObjectName("kizamiSearchPanel");
+            panel->setAttribute(Qt::WA_StyledBackground, true);
+            if (auto *frame=qobject_cast<QFrame *>(panel)) frame->setFrameShape(QFrame::NoFrame);
+            // Remove native frame/palette painting from the search-only subtree.
+            for (auto *child : panel->findChildren<QWidget *>()) {
+                if (child==field || qobject_cast<QAbstractButton *>(child)) continue;
+                child->setAutoFillBackground(false);
+                if (auto *frame=qobject_cast<QFrame *>(child)) frame->setFrameShape(QFrame::NoFrame);
+                if (auto *layout=child->layout()) {
+                    layout->setContentsMargins(0,0,0,0);
+                    layout->setSpacing(4);
+                }
+            }
+            if (auto *layout=p->term->layout()) layout->setSpacing(0);
+            panel->setAutoFillBackground(false);
+            if (auto *layout=panel->layout()) {
+                layout->setContentsMargins(6,4,6,4);
+                layout->setSpacing(4);
+            }
+            const auto sheet=QString(R"css(
+                QWidget#kizamiSearchPanel { background-color:#18181b; border:1px solid %1; }
+                QWidget#kizamiSearchPanel QWidget { background:transparent; color:#eeeae3; font:13px "DotMatrix Mono"; }
+                QWidget#kizamiSearchPanel QLabel { background:transparent; border:none; padding:0 3px; }
+                QWidget#kizamiSearchPanel QFrame { background:transparent; border:none; }
+                QWidget#kizamiSearchPanel QLineEdit { background:#242427; color:#eeeae3; border:1px solid #424249;
+                    padding:4px 7px; selection-background-color:%1; selection-color:%2; }
+                QWidget#kizamiSearchPanel QLineEdit:focus { border-color:%1; }
+                QWidget#kizamiSearchPanel QLineEdit[noMatch="true"] { color:#ff786b; border-color:#ff786b; }
+                QToolButton, QPushButton { background:#18181b; color:#eeeae3;
+                    border:1px solid transparent; padding:4px 7px; }
+                QToolButton:hover, QPushButton:hover { border-color:%1; color:%1; }
+                QToolButton:checked, QPushButton:checked { background:#414148; }
+            )css").arg(uiColor(),QColor(uiColor()).lightnessF()<0.42 ? "#ffffff" : "#101012") + menuTheme();
+            if (panel->styleSheet()!=sheet) panel->setStyleSheet(sheet);
+            // QTermWidget uses a red Base palette for unsuccessful searches.
+            // Detect that state and keep the background dark via the stylesheet.
+            if (!field->property("kizamiSearchStyled").toBool()) {
+                field->setProperty("kizamiSearchStyled",true);
+                auto *timer=new QTimer(field);
+                connect(timer,&QTimer::timeout,field,[field]{
+                    if (!field->isVisible()) return;
+                    const QColor base=field->palette().color(QPalette::Base);
+                    const bool miss=base.red()>base.green()+35 && base.red()>base.blue()+35;
+                    if (field->property("noMatch").toBool()!=miss) {
+                        field->setProperty("noMatch",miss);
+                        field->style()->unpolish(field); field->style()->polish(field); field->update();
+                    }
+                });
+                timer->start(150);
+            }
+        }
+    }
+    void terminalMenu(Pane *p, const QPoint &pos) {
+        QMenu menu(this);
+        menu.setStyleSheet(menuTheme());
+        auto *copy=menu.addAction("Copy");
+        auto *paste=menu.addAction("Paste");
+        auto *search=menu.addAction("Find in scrollback");
+        menu.addSeparator();
+        auto *plus=menu.addAction("Zoom in");
+        auto *minus=menu.addAction("Zoom out");
+        auto *reset=menu.addAction("Reset zoom");
+        QPointer<Pane> guard(p);
+        auto *chosen=menu.exec(pos);
+        if (!guard || !chosen) return;
+        if (chosen==copy) p->term->copyClipboard();
+        else if (chosen==paste) p->term->pasteClipboard();
+        else if (chosen==search) { p->term->toggleShowSearchBar(); styleSearch(p); }
+        else if (chosen==plus) zoomPane(p,1);
+        else if (chosen==minus) zoomPane(p,-1);
+        else if (chosen==reset) zoomPane(p,0);
+    }
+
     bool eventFilter(QObject *object, QEvent *e) override {
+        if (e->type()==QEvent::ContextMenu && isActiveWindow()) {
+            auto *w=qobject_cast<QWidget *>(object);
+            auto *s=selected();
+            if (w && s) for (auto *p : s->leaves) {
+                if (w==p->term || p->term->isAncestorOf(w)) {
+                    // Leave text editing menus in the native search field alone.
+                    if (qobject_cast<QLineEdit *>(w)) break;
+                    auto *ce=static_cast<QContextMenuEvent *>(e);
+                    terminalMenu(p,ce->globalPos());
+                    return true;
+                }
+            }
+        }
+        if (e->type()==QEvent::Show && askBeforePaste && askBeforePaste->isChecked())
+            setupPastePrompt(qobject_cast<QMessageBox *>(object));
         if (object == pages && (e->type()==QEvent::Resize || e->type()==QEvent::Move))
             positionStudio();
         return QMainWindow::eventFilter(object,e);
@@ -881,13 +1266,24 @@ end
 
     void appearance(Pane *p) {
         auto *t = p->term;
-        QFont f(family->currentFont().family(),points->value());
+        QFont f(family->currentFont().family(),qBound(7, points->value()+t->property("zoomOffset").toInt(), 32));
+        // Keep normal text in the selected face. Only the banner uses the
+        // two private glyphs in the bundled, process-local fallback.
+        if (!startupFile.isEmpty() && qEnvironmentVariableIsSet("KIZAMI_SOLID_CAPS"))
+            f.setFamilies(QStringList{family->currentFont().family(), QStringLiteral("Kizami Caps")});
         f.setStyleHint(QFont::Monospace);
         f.setFixedPitch(true);
         f.setBold(bold->isChecked());
-        if (t->property("studioFont").toString()!=f.toString()) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
+        const quint32 enabled = ligatures->isChecked() ? 1u : 0u;
+        f.setFeature("liga",enabled);
+        f.setFeature("clig",enabled);
+        f.setFeature("calt",enabled);
+#endif
+        // QFont::toString() does not reliably include feature tags.
+        if (t->property("studioFont").value<QFont>() != f) {
             t->setTerminalFont(f);
-            t->setProperty("studioFont",f.toString());
+            t->setProperty("studioFont",QVariant::fromValue(f));
         }
         const int m = qMax(1,inset->value());
         p->layout()->setContentsMargins(m,m,m,m);
@@ -896,6 +1292,7 @@ end
         t->setKeyboardCursorShape(cursor->currentIndex()==1 ? Shape::BlockCursor :
                                   cursor->currentIndex()==2 ? Shape::UnderlineCursor : Shape::IBeamCursor);
         t->setBlinkingCursor(blink->isChecked());
+        t->setConfirmMultilinePaste(askBeforePaste->isChecked());
         t->update();
     }
 
@@ -924,6 +1321,7 @@ end
         prefs.setValue("font",family->currentFont().family());
         prefs.setValue("points",points->value());
         prefs.setValue("bold",bold->isChecked());
+        prefs.setValue("ligatures",ligatures->isChecked());
         prefs.setValue("padding",inset->value());
         prefs.setValue("opacity",opacity->value());
         prefs.setValue("cursor",cursor->currentIndex());
@@ -932,6 +1330,8 @@ end
         prefs.setValue("accent",tint->currentIndex());
         prefs.setValue("customHex",customHex);
         prefs.setValue("minimal",minimal->isChecked());
+        prefs.setValue("confirmMultilinePaste",askBeforePaste->isChecked());
+        prefs.setValue("confirmClose",askBeforeClose->isChecked());
         prefs.setValue("duration",speed->value());
         prefs.setValue("reduced",reduced->isChecked());
         prefs.setValue("history",history->value());
@@ -944,15 +1344,18 @@ end
         auto value=[this,reset](QString k, QVariant fallback) {
             return reset ? fallback : prefs.value(k,fallback);
         };
-        family->setCurrentFont(QFont(value("font",QStringLiteral("DotMatrix Mono")).toString()));
+        family->setCurrentFont(QFont(monoFamily(value("font",QStringLiteral("DotMatrix Mono")).toString())));
         points->setValue(value("points",12).toInt());
         bold->setChecked(value("bold",false).toBool());
+        ligatures->setChecked(value("ligatures",false).toBool());
         inset->setValue(value("padding",18).toInt());
         opacity->setValue(value("opacity",100).toInt());
         cursor->setCurrentIndex(qBound(0,value("cursor",0).toInt(),2));
         blink->setChecked(value("blink",true).toBool());
         showStatus->setChecked(value("status",true).toBool());
         minimal->setChecked(value("minimal",false).toBool());
+        askBeforePaste->setChecked(value("confirmMultilinePaste",true).toBool());
+        askBeforeClose->setChecked(value("confirmClose",true).toBool());
         const auto stored=value("customHex",QStringLiteral("#ff4937")).toString();
         setHex(stored);
         tint->setCurrentIndex(qBound(0,value("accent",0).toInt(),tint->count()-1));
@@ -992,7 +1395,7 @@ end
         for (auto *item : studio->findChildren<QCheckBox *>()) {
             item->setProperty("accent",uiColor()); item->update();
         }
-        for (auto *item : {cursor,tint}) {
+        for (auto *item : {cursor,tint,static_cast<QComboBox *>(family)}) {
             item->setProperty("accent",uiColor()); item->update();
         }
         studio->setStyleSheet(QString(R"css(
@@ -1010,15 +1413,18 @@ end
           QLabel#quiet {color:#b4b1ac; font-size:12px;}
           QPushButton,QSpinBox,QComboBox {background:#26262b; border:1px solid #393940;
               border-radius:4px; padding:6px 8px; min-height:17px;}
+          QComboBox#fontChoice {background:transparent; border:none; padding:0 2px 0 8px;}
+          QComboBox#fontChoice::drop-down {subcontrol-origin:border; subcontrol-position:top right;
+              width:32px; border:none; background:transparent;}
+          QComboBox#fontChoice::down-arrow {image:none; border:none;}
+          QComboBox#fontChoice QLineEdit {background:transparent; border:none; margin:0; padding:0;
+              color:#eeeae3; selection-background-color:#48484e; selection-color:white;}
           QComboBox QAbstractItemView {background:#242427; color:#eeeae3; selection-background-color:#47474c;}
           QPushButton:hover,QPushButton:focus,QComboBox:focus,QSpinBox:focus {border-color:%1;}
           QPushButton#done {background:%1; color:%2; font-weight:bold;}
           QSlider::groove:horizontal {background:#414148; height:4px; border-radius:2px;}
           QSlider::sub-page:horizontal {background:%1; border-radius:2px;}
           QSlider::handle:horizontal {background:%1; width:12px; margin:-4px 0; border-radius:6px;}
-          QCheckBox {spacing:9px; min-height:22px;}
-          QCheckBox::indicator {width:14px; height:14px; border:1px solid #77777d; border-radius:3px;}
-          QCheckBox::indicator:checked {background:%1; border-color:%1;}
           QScrollBar:vertical {width:7px; background:#18181b;}
           QScrollBar::handle:vertical {background:#505055; min-height:28px; border-radius:3px;}
           QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
@@ -1127,7 +1533,7 @@ end
         };
 
         section("01 / TYPE");
-        family=new QFontComboBox;
+        family=new StudioFontChoice;
         family->setAccessibleName("Terminal font");
         family->setFontFilters(QFontComboBox::MonospacedFonts);
         family->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -1136,12 +1542,19 @@ end
         connect(family,&QFontComboBox::currentFontChanged,this,changed);
         points=spin("Font size",7,32," pt");
         bold=check("Bold text");
+        ligatures=check("Font ligatures");
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
+        ligatures->setToolTip("Combine operators such as -> and != in supported fonts.");
+#else
+        ligatures->setEnabled(false);
+        ligatures->setToolTip("Font ligatures require Qt 6.7 or later.");
+#endif
 
         section("02 / SURFACE");
         inset=slider("Pane padding",1,40," px");
         opacity=slider("Background opacity",40,100,"%");
         tint=new StudioChoice;
-        tint->addItem("Follow roll",QString());
+        tint->addItem(qEnvironmentVariableIsEmpty("KOKEI_ROOT") ? "Default" : "Follow roll",QString());
         tint->addItem("Signal","#ff4937");
         tint->addItem("Phosphor","#76edaf");
         tint->addItem("Amber","#ffb345");
@@ -1187,6 +1600,10 @@ end
         minimal=check("Minimal mode   ·   Ctrl+Shift+M");
         minimal->setToolTip("Hide both bars. Ctrl+Shift+M restores them. Ctrl+, opens Studio.");
         showStatus=check("Show status bar");
+        askBeforeClose=check("Confirm before closing");
+        askBeforeClose->setToolTip("Ask before closing windows, tabs or panes. Turning this off can stop running commands without warning.");
+        askBeforePaste=check("Confirm multiline paste");
+        askBeforePaste->setToolTip("Pasting multiple lines can run commands immediately. Keep this on to review them first.");
         speed=slider("Tab animation",70,400," ms");
         reduced=check("Reduce motion");
         reduced->setObjectName("motion");
@@ -1229,11 +1646,13 @@ end
     QShortcut *escapeStudio = nullptr;
 
 public:
-    Kizami() {
+    explicit Kizami(const QString &shell, const QString &dir, const QStringList &command)
+        : shellPath(shell), initialDirectory(dir), initialCommand(command) {
         setWindowTitle("Kizami");
         setWindowFlag(Qt::FramelessWindowHint);
         resize(1100, 700);
-        accent = qEnvironmentVariable("KOKEI_ACCENT", "dedede");
+        const bool standalone=qEnvironmentVariableIsEmpty("KOKEI_ROOT");
+        accent = standalone ? QStringLiteral("#ff4937") : qEnvironmentVariable("KOKEI_ACCENT", "dedede");
         if (!accent.startsWith('#')) accent.prepend('#');
         accent = QColor(accent).isValid() ? QColor(accent).name() : QString("#dedede");
         stockAccent = accent;
@@ -1275,8 +1694,13 @@ public:
             item->setAttribute(Qt::WA_TransparentForMouseEvents);
             return item;
         };
+        auto *brand = new QLabel(bar);
+        brand->setFixedSize(24, 24);
+        brand->setPixmap(QApplication::windowIcon().pixmap(QSize(24,24), devicePixelRatioF()));
+        brand->setAttribute(Qt::WA_TransparentForMouseEvents);
+        row->addWidget(brand);
         row->addWidget(ink("K I Z A M I  "));
-        tabs->setFont(QFont("DotMatrix Mono", 10));
+        tabs->setFont(QFont(monoFamily(), 10));
         tabs->setExpanding(false);
         tabs->setUsesScrollButtons(true);
         tabs->setAccent(QColor(accent));
@@ -1296,13 +1720,13 @@ public:
         button("◫", "Split right (Ctrl+Shift+D)", [this]{ splitPane(Qt::Horizontal); });
         button("⊟", "Split below (Ctrl+Shift+E)", [this]{ splitPane(Qt::Vertical); });
         row->addStretch();
-        stock = ink("● " + qEnvironmentVariable("KOKEI_STOCK","Carbon").toUpper());
+        stock = ink("● " + (standalone ? QStringLiteral("STANDALONE") : QStringLiteral("KŌKEI")));
         row->addWidget(stock);
         button("⚙", "Appearance Studio (Ctrl+,)", [this]{ toggleStudio(); });
         button("−", "Minimise", [this]{ showMinimized(); });
         button("□", "Maximise or restore", [this]{ isMaximized() ? showNormal() : showMaximized(); });
         button("×", "Close window", [this]{ close(); });
-        status->addWidget(ink("● FISH"));
+        status->addWidget(ink("● " + QFileInfo(shellPath).fileName().toUpper()));
         status->addStretch();
         status->addWidget(new QLabel("刻み / KIZAMI"));
         status->addStretch();
@@ -1314,6 +1738,13 @@ public:
             auto *shortcut = new QShortcut(QKeySequence(sequence), this);
             connect(shortcut, &QShortcut::activated, this, fn);
         };
+        key("Ctrl+Shift+N", [this]{
+            QStringList args{qEnvironmentVariableIsEmpty("KOKEI_ROOT") ? "--standalone" : "--kokei", "--shell", shellPath};
+            const auto dir=directory(current());
+            if (QDir(dir).exists() && !dir.isEmpty()) args << "--working-directory" << dir;
+            if (!QProcess::startDetached(QCoreApplication::applicationFilePath(),args))
+                QMessageBox::warning(this,"Kizami","Could not open a new window.");
+        });
         key("Ctrl+Shift+T", [this]{ openSession(); });
         key("Ctrl+Shift+W", [this]{ closeFocused(); });
         key("Ctrl+Shift+D", [this]{ splitPane(Qt::Horizontal); });
@@ -1339,9 +1770,17 @@ public:
         key("Ctrl+Shift+Tab", [cycle]{ cycle(-1); });
         key("Ctrl+Shift+C", [this]{ if (current()) current()->copyClipboard(); });
         key("Ctrl+Shift+V", [this]{ if (current()) current()->pasteClipboard(); });
+        key("Ctrl+Shift+F", [this]{ if (auto *s=selected(); s && s->active) { s->active->term->toggleShowSearchBar(); styleSearch(s->active); } });
+        key("Ctrl++", [this]{ zoomFocused(1); });
+        key("Ctrl+=", [this]{ zoomFocused(1); });
+        key("Ctrl+-", [this]{ zoomFocused(-1); });
+        key("Ctrl+0", [this]{ zoomFocused(0); });
         createStudio(root);
+        pages->removeEventFilter(this);
+        qApp->installEventFilter(this);
         key("Ctrl+,", [this]{ toggleStudio(); });
         key("Ctrl+Shift+M", [this]{ minimal->toggle(); });
+        initialRoll();
         openSession();
         liveTheme();
         auto *timer = new QTimer(this);
@@ -1359,16 +1798,89 @@ public:
 };
 
 int main(int argc, char **argv) {
+    QStringList command;
+    for (int i=1;i<argc;++i) {
+        if (QByteArray(argv[i])=="-e") {
+            for (int j=i+1;j<argc;++j) command << QString::fromLocal8Bit(argv[j]);
+            if (command.isEmpty()) { qCritical("-e requires a command."); return 2; }
+            argc=i; argv[i]=nullptr; break;
+        }
+        if (QByteArray(argv[i])=="--shell" || QByteArray(argv[i])=="--working-directory") ++i;
+    }
     QApplication app(argc, argv);
+    if (qEnvironmentVariableIsSet("KIZAMI_TRACE_SCROLL")) qInfo()<<"Kizami 013c scroll preview";
     app.setApplicationName("Kizami");
-    app.setApplicationVersion("0.1.0");
+    app.setDesktopFileName("kizami");
+    app.setWindowIcon(QIcon(":/branding/kizami.png"));
+    app.setApplicationVersion("1.0.0-alpha.1");
     qputenv("TERM_PROGRAM", "Kizami");
-    qputenv("TERM_PROGRAM_VERSION", "0.1.0");
+    qputenv("TERM_PROGRAM_VERSION", "1.0.0-alpha.1");
+    QCommandLineParser cli;
+    cli.addHelpOption();
+    cli.addVersionOption();
+    cli.addOption(QCommandLineOption("standalone","Ignore Kōkei and use normal shell startup."));
+    cli.addOption(QCommandLineOption("kokei","Use the installed Kōkei session."));
+    cli.addOption(QCommandLineOption("shell","Use a shell name or absolute executable path.","program"));
+    cli.addOption(QCommandLineOption("working-directory","Initial terminal directory.","directory"));
+    cli.addOption(QCommandLineOption("e","Execute command and remaining arguments (must be last option).","command"));
+    cli.process(app);
+    QString dir;
+    if (cli.isSet("working-directory")) {
+        dir=QDir(cli.value("working-directory")).absolutePath();
+        if (!QFileInfo(dir).isDir()) { qCritical("Working directory does not exist."); return 2; }
+    }
+    if (!command.isEmpty()) {
+        QString exe=command.first();
+        if (!exe.contains('/')) exe=QStandardPaths::findExecutable(exe);
+        else exe=QDir(dir.isEmpty()?QDir::currentPath():dir).absoluteFilePath(exe);
+        if (!QFileInfo(exe).isFile() || !QFileInfo(exe).isExecutable()) { qCritical("Command is not executable."); return 2; }
+        command[0]=exe;
+    }
+    if (cli.isSet("standalone") && cli.isSet("kokei")) cli.showHelp(2);
     qunsetenv("KIZAMI_STARTUP");
-    const QString script = QDir::homePath() + "/Projects/Kizami/config/kokei.fish";
-    if (!qEnvironmentVariableIsEmpty("KOKEI_ROOT") && QFileInfo(script).isReadable())
-        qputenv("KIZAMI_STARTUP", QFile::encodeName(script));
-    Kizami window;
+    qunsetenv("KIZAMI_FETCH");
+    QString root=qEnvironmentVariable("KOKEI_ROOT");
+    const auto installed=QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                         + "/kairo-kokei-alpha1";
+    if (root.isEmpty() && (cli.isSet("kokei") ||
+         qEnvironmentVariable("NIRI_CONFIG")==installed+"/session/config.kdl" ||
+         qEnvironmentVariable("XDG_CURRENT_DESKTOP").contains("kokei",Qt::CaseInsensitive)))
+        root=installed;
+    const QFileInfo rolls(root+"/rolls.py");
+    const bool integrated=!cli.isSet("standalone") && QDir::isAbsolutePath(root)
+        && !root.isEmpty() && rolls.isFile() && rolls.isReadable()
+        && !QStandardPaths::findExecutable("python3").isEmpty();
+    if (cli.isSet("kokei") && !integrated) {
+        qCritical("Kōkei requires a readable rolls.py and Python 3. Check KOKEI_ROOT.");
+        return 2;
+    }
+    if (integrated) qputenv("KOKEI_ROOT",QFile::encodeName(root));
+    else for (auto key : {"KOKEI_ROOT","KOKEI_FRAME","KOKEI_STOCK","KOKEI_ACCENT","KOKEI_INK","KOKEI_BASE"})
+        qunsetenv(key);
+    QString requested=cli.value("shell");
+    if (cli.isSet("shell")) {
+        if (!requested.contains('/')) requested=QStandardPaths::findExecutable(requested);
+        if (requested.isEmpty() || !QDir::isAbsolutePath(requested)) {
+            qCritical("Shell not found. Give an executable name or absolute path.");
+            return 2;
+        }
+    }
+    const auto *account=getpwuid(getuid());
+    const std::string login=account && account->pw_shell ? account->pw_shell : "";
+    const auto fish=integrated ? QStandardPaths::findExecutable("fish") : QString();
+    const auto shell=startup::selectShell(QFile::encodeName(requested).toStdString(),
+        QFile::encodeName(fish).toStdString(),qgetenv("SHELL").toStdString(),login);
+    if (shell.empty()) {
+        qCritical("No usable shell. Try --shell /bin/sh.");
+        return 2;
+    }
+    const QString program=QFile::decodeName(shell.c_str());
+    qputenv("SHELL",QFile::encodeName(program));
+    qunsetenv("KIZAMI_SOLID_CAPS");
+    if (integrated && QFileInfo(program).fileName()=="fish" &&
+        QFontDatabase::addApplicationFont(":/branding/caps.ttf") >= 0)
+        qputenv("KIZAMI_SOLID_CAPS","1");
+    Kizami window(program,dir,command);
     window.show();
     return app.exec();
 }

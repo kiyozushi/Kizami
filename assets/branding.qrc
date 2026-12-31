@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/branding">
+    <file>kizami.png</file>
+    <file>caps.ttf</file>
+    <file>kokei.fish</file>
+  </qresource>
+</RCC>

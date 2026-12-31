@@ -1,4 +1,6 @@
 build/
 .vscode/
-build/
-.vscode/
+__pycache__/
+*.pyc
+
+*.opacity-backup

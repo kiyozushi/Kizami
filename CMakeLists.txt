@@ -1,20 +1,11 @@
-cmake_minimum_required(VERSION 3.20)
-
-project(Kizami VERSION 0.1.0 LANGUAGES CXX)
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+cmake_minimum_required(VERSION 3.18)
+project(Kizami LANGUAGES CXX)
 set(CMAKE_AUTOMOC ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
+set(CMAKE_AUTORCC ON)
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
-find_package(qtermwidget6 REQUIRED)
-
-add_executable(kizami
-    src/main.cpp
-)
-
-target_link_libraries(kizami PRIVATE
-    Qt6::Widgets
-    qtermwidget6
-)
+find_library(QTERMWIDGET_LIB NAMES qtermwidget6 REQUIRED)
+find_path(QTERMWIDGET_INCLUDE qtermwidget6/qtermwidget.h REQUIRED)
+add_executable(kizami src/main.cpp assets/branding.qrc)
+target_compile_features(kizami PRIVATE cxx_std_17)
+target_include_directories(kizami PRIVATE ${QTERMWIDGET_INCLUDE} ${QTERMWIDGET_INCLUDE}/qtermwidget6)
+target_link_libraries(kizami PRIVATE Qt6::Widgets ${QTERMWIDGET_LIB})

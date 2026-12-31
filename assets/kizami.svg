@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512">
+  <title>Kizami</title>
+  <rect width="128" height="128" rx="27" fill="#18181b"/>
+  <path fill="#ff4937" d="M23 30H39V54L63 30H85L51 64L85 98H63L39 74V98H23V74L33 64L23 54Z M82 86H112V98H94Z"/>
+</svg>

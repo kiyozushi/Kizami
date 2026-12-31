@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kizami
+GenericName=Terminal Emulator
+Comment=Open a terminal with tabs and split panes
+Exec=kizami
+Icon=kizami
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=kizami
