@@ -1,258 +1,245 @@
-#include <QApplication>
-#include <QMainWindow>
-#include <QFont>
-#include <QStringList>
-#include <QDir>
-#include <QFileInfo>
-#include <QWidget>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QLabel>
-#include <QPushButton>
-#include <QMouseEvent>
-#include <QWindow>
-#include <QColor>
-
+// Kizami 004 — Qt 6 / QTermWidget 6 / Linux / C++17
+#include <QtWidgets>
 #include <qtermwidget6/qtermwidget.h>
 
-class TitleBar : public QWidget
-{
-public:
-    explicit TitleBar(QWidget *parent = nullptr)
-        : QWidget(parent)
-    {
-    }
-
+class TitleBar final : public QFrame {
 protected:
-    void mousePressEvent(QMouseEvent *event) override
-    {
-        if (event->button() == Qt::LeftButton) {
-            if (auto *handle = window()->windowHandle()) {
-                handle->startSystemMove();
-            }
-        }
-
-        QWidget::mousePressEvent(event);
+    void mousePressEvent(QMouseEvent *event) override {
+        auto *handle = window()->windowHandle();
+        if (event->button() == Qt::LeftButton && handle && handle->startSystemMove())
+            return;
+        QFrame::mousePressEvent(event);
     }
 };
 
-int main(int argc, char *argv[])
-{
-    QApplication app(argc, argv);
+class Kizami final : public QMainWindow {
+    QTabBar *tabs = new QTabBar;
+    QStackedWidget *pages = new QStackedWidget;
+    QLabel *counter = new QLabel;
+    bool closing = false;
 
+    QTermWidget *current() const {
+        return static_cast<QTermWidget *>(pages->currentWidget());
+    }
+
+    static QString number(int index) {
+        return QString("%1").arg(index + 1, 2, 10, QChar('0'));
+    }
+
+    // Fish may not emit OSC 7 with --no-config. Read the local shell's
+    // directory directly in that case, without running commands in it.
+    static QString directory(QTermWidget *term) {
+        if (!term) return QDir::currentPath();
+        const auto pid = term->getShellPID();
+        if (pid > 0) {
+            const auto path = QFileInfo(QString("/proc/%1/cwd").arg(pid)).symLinkTarget();
+            if (!path.isEmpty() && QDir(path).exists()) return path;
+        }
+        return term->property("folder").toString();
+    }
+
+    void label(int i, const QString &path) {
+        if (i < 0 || i >= tabs->count() || path.isEmpty()) return;
+        pages->widget(i)->setProperty("folder", path);
+        auto name = path == QDir::homePath() ? QString("HOME") : QDir(path).dirName();
+        if (name.isEmpty()) name = "/";
+        name.replace(QRegularExpression("[\\x00-\\x1f]"), "?");
+        name.replace("&", "&&");
+        tabs->setTabText(i, number(i) + " / " + name.toUpper());
+        tabs->setTabToolTip(i, Qt::convertFromPlainText(path));
+    }
+
+    void activate(int i) {
+        if (i < 0 || i >= pages->count()) return;
+        pages->setCurrentIndex(i);
+        counter->setText("SESSION " + number(i));
+        current()->setFocus();
+    }
+
+    // Signal blocking keeps tab and page indices paired during removal.
+    void removeSession(QTermWidget *term) {
+        int i = pages->indexOf(term);
+        if (closing || i < 0) return;
+        {
+            QSignalBlocker guard(tabs);
+            tabs->removeTab(i);
+            pages->removeWidget(term);
+        }
+        term->deleteLater();
+        if (!tabs->count()) {
+            close();
+            return;
+        }
+        for (int j = i; j < pages->count(); ++j)
+            label(j, pages->widget(j)->property("folder").toString());
+        activate(tabs->currentIndex());
+    }
+
+    bool confirm(const QString &question) {
+        return QMessageBox::question(this, "Kizami", question +
+            "\nRunning commands may stop.", QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No) == QMessageBox::Yes;
+    }
+
+    void requestClose(int i) {
+        QPointer<QTermWidget> term = static_cast<QTermWidget *>(pages->widget(i));
+        if (term && confirm("Close " + tabs->tabText(i) + "?") && term)
+            removeSession(term);
+    }
+
+    void closeEvent(QCloseEvent *event) override {
+        if (pages->count() && !confirm("Close all terminal sessions?")) {
+            event->ignore();
+            return;
+        }
+        closing = true;
+        event->accept();
+    }
+
+    void openSession() {
+        QString path = directory(current());
+        if (path.isEmpty() || !QDir(path).exists()) path = QDir::homePath();
+        auto *term = new QTermWidget(0, pages);
+        term->setWorkingDirectory(path);
+        term->setShellProgram("/usr/bin/fish");
+        if (!qEnvironmentVariableIsEmpty("KIZAMI_STARTUP"))
+            term->setArgs(QStringList{"--no-config", "-C", "source \"$KIZAMI_STARTUP\""});
+        QFont font("DotMatrix Mono", 12);
+        font.setStyleHint(QFont::Monospace);
+        font.setFixedPitch(true);
+        term->setTerminalFont(font);
+        term->setColorScheme("Linux");
+        term->setMargin(18);
+        term->setTerminalSizeHint(false);
+        term->setTerminalOpacity(1.0);
+        term->setBlinkingCursor(true);
+
+        const int i = pages->addWidget(term);
+        tabs->addTab("Terminal");
+        label(i, path);
+        connect(term, &QTermWidget::currentDirectoryChanged, this,
+                [this, term](const QString &dir) {
+            if (QDir::isAbsolutePath(dir)) label(pages->indexOf(term), dir);
+        });
+        connect(term, &QTermWidget::finished, this, [this, term] {
+            removeSession(term);
+        });
+        tabs->setCurrentIndex(i);
+        term->startShellProgram();
+        activate(i);
+    }
+
+public:
+    Kizami() {
+        setWindowTitle("Kizami");
+        setWindowFlag(Qt::FramelessWindowHint);
+        resize(1100, 700);
+        auto accent = qEnvironmentVariable("KOKEI_ACCENT", "dedede");
+        if (!accent.startsWith('#')) accent.prepend('#');
+        accent = QColor(accent).isValid() ? QColor(accent).name() : QString("#dedede");
+        auto *root = new QWidget;
+        setCentralWidget(root);
+        auto *layout = new QVBoxLayout(root);
+        layout->setContentsMargins(0,0,0,0);
+        layout->setSpacing(0);
+        auto *bar = new TitleBar;
+        bar->setFixedHeight(38);
+        auto *row = new QHBoxLayout(bar);
+        row->setContentsMargins(14,0,6,0);
+        row->setSpacing(5);
+        layout->addWidget(bar);
+        layout->addWidget(pages, 1);
+        auto *bottom = new QFrame;
+        bottom->setFixedHeight(26);
+        layout->addWidget(bottom);
+        auto *status = new QHBoxLayout(bottom);
+        status->setContentsMargins(14,0,14,0);
+
+        const auto style = QString(R"(
+            QFrame { background: #19191b; color: #a59f97; font: 10pt "DotMatrix Mono"; }
+            QLabel#ink { color: %1; }
+            QTabBar::tab { color: #a59f97; padding: 8px 10px; border-bottom: 2px solid transparent; }
+            QTabBar::tab:selected { background: #28282a; color: %1; border-bottom-color: %1; }
+            QPushButton { background: transparent; border: none; color: #dedede; font-size: 16px; }
+            QPushButton:hover { background: #353538; color: %1; }
+        )").arg(accent);
+        bar->setStyleSheet(style);
+        bottom->setStyleSheet(style);
+        auto ink = [](QString text) {
+            auto *item = new QLabel(text);
+            item->setTextFormat(Qt::PlainText);
+            item->setObjectName("ink");
+            item->setAttribute(Qt::WA_TransparentForMouseEvents);
+            return item;
+        };
+        row->addWidget(ink("K I Z A M I  "));
+        tabs->setFont(QFont("DotMatrix Mono", 10));
+        tabs->setExpanding(false);
+        tabs->setUsesScrollButtons(true);
+        tabs->setTabsClosable(true);
+        tabs->setElideMode(Qt::ElideRight);
+        tabs->setMinimumWidth(90);
+        tabs->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+        row->addWidget(tabs);
+        auto button = [&](QString text, QString tip, auto fn) {
+            auto *b = new QPushButton(text);
+            b->setFixedSize(30,28);
+            b->setToolTip(tip);
+            b->setFocusPolicy(Qt::NoFocus);
+            row->addWidget(b);
+            connect(b, &QPushButton::clicked, this, fn);
+        };
+        button("+", "New tab (Ctrl+Shift+T)", [this]{ openSession(); });
+        row->addStretch();
+        row->addWidget(ink("● " + qEnvironmentVariable("KOKEI_STOCK","Carbon").toUpper()));
+        button("−", "Minimise", [this]{ showMinimized(); });
+        button("□", "Maximise or restore", [this]{ isMaximized() ? showNormal() : showMaximized(); });
+        button("×", "Close window", [this]{ close(); });
+        status->addWidget(ink("● FISH"));
+        status->addStretch();
+        status->addWidget(new QLabel("刻み / KIZAMI"));
+        status->addStretch();
+        status->addWidget(counter);
+
+        connect(tabs, &QTabBar::currentChanged, this, &Kizami::activate);
+        connect(tabs, &QTabBar::tabCloseRequested, this, &Kizami::requestClose);
+        auto key = [this](QString sequence, auto fn) {
+            auto *shortcut = new QShortcut(QKeySequence(sequence), this);
+            connect(shortcut, &QShortcut::activated, this, fn);
+        };
+        key("Ctrl+Shift+T", [this]{ openSession(); });
+        key("Ctrl+Shift+W", [this]{ requestClose(tabs->currentIndex()); });
+        auto cycle = [this](int step) {
+            int n = tabs->count();
+            if (n) tabs->setCurrentIndex((tabs->currentIndex()+step+n)%n);
+        };
+        key("Ctrl+Tab", [cycle]{ cycle(1); });
+        key("Ctrl+Shift+Tab", [cycle]{ cycle(-1); });
+        key("Ctrl+Shift+C", [this]{ if (current()) current()->copyClipboard(); });
+        key("Ctrl+Shift+V", [this]{ if (current()) current()->pasteClipboard(); });
+        openSession();
+        auto *timer = new QTimer(this);
+        connect(timer, &QTimer::timeout, this, [this] {
+            auto *term = current();
+            if (!term || !isActiveWindow()) return;
+            auto dir = directory(term);
+            if (dir != term->property("folder").toString()) label(pages->currentIndex(), dir);
+        });
+        timer->start(750);
+    }
+};
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
     app.setApplicationName("Kizami");
     app.setApplicationVersion("0.1.0");
-
     qputenv("TERM_PROGRAM", "Kizami");
     qputenv("TERM_PROGRAM_VERSION", "0.1.0");
-
-    // Read the active Kokei palette.
-    QString accent = qEnvironmentVariable(
-        "KOKEI_ACCENT", "dedede"
-    );
-
-    if (!accent.startsWith("#")) {
-        accent.prepend("#");
-    }
-
-    if (!QColor(accent).isValid()) {
-        accent = "#dedede";
-    }
-
-    QString stock = qEnvironmentVariable(
-        "KOKEI_STOCK", "Carbon"
-    );
-
-    // Create the main window.
-    QMainWindow window;
-
-    window.setWindowTitle("Kizami");
-    window.setWindowFlag(Qt::FramelessWindowHint);
-    window.resize(1100, 700);
-
-    // Main application container.
-    auto *root = new QWidget(&window);
-
-    root->setStyleSheet(
-        "background-color: #101012;"
-        "color: #fff8eb;"
-    );
-
-    auto *layout = new QVBoxLayout(root);
-
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(0);
-
-    // Custom title bar.
-    auto *titleBar = new TitleBar(root);
-
-    titleBar->setFixedHeight(38);
-    titleBar->setStyleSheet(
-        "background-color: #19191b;"
-    );
-
-    auto *titleLayout = new QHBoxLayout(titleBar);
-
-    titleLayout->setContentsMargins(14, 0, 8, 0);
-    titleLayout->setSpacing(12);
-
-    auto *brand = new QLabel("K I Z A M I");
-
-    brand->setFont(QFont("DotMatrix Mono", 11));
-    brand->setStyleSheet(
-        "color: " + accent + ";"
-    );
-
-    brand->setAttribute(Qt::WA_TransparentForMouseEvents);
-
-    auto *session = new QLabel("01 / TERMINAL");
-
-    session->setFont(QFont("DotMatrix Mono", 10));
-    session->setStyleSheet(
-        "background-color: #28282a;"
-        "color: " + accent + ";"
-        "padding: 6px 14px;"
-        "border-bottom: 2px solid " + accent + ";"
-    );
-
-    auto *stockLabel = new QLabel(
-        "● " + stock.toUpper()
-    );
-
-    stockLabel->setFont(QFont("DotMatrix Mono", 10));
-    stockLabel->setStyleSheet(
-        "color: " + accent + ";"
-    );
-
-    stockLabel->setAttribute(
-        Qt::WA_TransparentForMouseEvents
-    );
-
-    // Window controls.
-    auto *minimize = new QPushButton("−");
-    auto *maximize = new QPushButton("□");
-    auto *close = new QPushButton("×");
-
-    for (auto *button : {minimize, maximize, close}) {
-        button->setFixedSize(30, 28);
-
-        button->setStyleSheet(
-            "QPushButton {"
-            "background: transparent;"
-            "border: none;"
-            "color: #a59f97;"
-            "font-size: 16px;"
-            "}"
-            "QPushButton:hover {"
-            "background: #303032;"
-            "color: #fff8eb;"
-            "}"
-        );
-    }
-
-    QObject::connect(
-        minimize, &QPushButton::clicked,
-        &window, &QWidget::showMinimized
-    );
-
-    QObject::connect(
-        maximize, &QPushButton::clicked,
-        &window, [&window]() {
-            if (window.isMaximized()) {
-                window.showNormal();
-            } else {
-                window.showMaximized();
-            }
-        }
-    );
-
-    QObject::connect(
-        close, &QPushButton::clicked,
-        &window, &QWidget::close
-    );
-
-    titleLayout->addWidget(brand);
-    titleLayout->addWidget(session);
-    titleLayout->addStretch();
-    titleLayout->addWidget(stockLabel);
-    titleLayout->addWidget(minimize);
-    titleLayout->addWidget(maximize);
-    titleLayout->addWidget(close);
-
-    layout->addWidget(titleBar);
-
-    // Terminal engine.
-    auto *terminal = new QTermWidget(0, root);
-
-    terminal->setShellProgram("/usr/bin/fish");
-
-    if (!qEnvironmentVariableIsEmpty("KOKEI_ROOT")) {
-        QString script = QDir::homePath()
-            + "/Projects/Kizami/config/kokei.fish";
-
-        if (QFileInfo::exists(script)) {
-            terminal->setArgs(QStringList{
-                "--no-config",
-                "-C",
-                "source \"" + script + "\""
-            });
-        }
-    }
-
-    QFont terminalFont("DotMatrix Mono", 12);
-
-    terminalFont.setStyleHint(QFont::Monospace);
-    terminalFont.setFixedPitch(true);
-
-    terminal->setTerminalFont(terminalFont);
-    terminal->setColorScheme("Linux");
-    terminal->setMargin(18);
-    terminal->setTerminalSizeHint(false);
-    terminal->setTerminalOpacity(1.0);
-    terminal->setBlinkingCursor(true);
-
-    layout->addWidget(terminal, 1);
-
-    // Bottom status bar.
-    auto *statusBar = new QWidget(root);
-
-    statusBar->setFixedHeight(26);
-    statusBar->setStyleSheet(
-        "background-color: #19191b;"
-    );
-
-    auto *statusLayout = new QHBoxLayout(statusBar);
-
-    statusLayout->setContentsMargins(14, 0, 14, 0);
-
-    auto *shellLabel = new QLabel("● FISH");
-    auto *identity = new QLabel("刻み / KIZAMI");
-    auto *sessionLabel = new QLabel("SESSION 01");
-
-    shellLabel->setStyleSheet("color: " + accent + ";");
-    identity->setStyleSheet("color: #777777;");
-    sessionLabel->setStyleSheet("color: #a59f97;");
-
-    for (auto *label : {
-        shellLabel, identity, sessionLabel
-    }) {
-        label->setFont(QFont("DotMatrix Mono", 9));
-    }
-
-    statusLayout->addWidget(shellLabel);
-    statusLayout->addStretch();
-    statusLayout->addWidget(identity);
-    statusLayout->addStretch();
-    statusLayout->addWidget(sessionLabel);
-
-    layout->addWidget(statusBar);
-
-    window.setCentralWidget(root);
-
-    terminal->startShellProgram();
-
+    qunsetenv("KIZAMI_STARTUP");
+    const QString script = QDir::homePath() + "/Projects/Kizami/config/kokei.fish";
+    if (!qEnvironmentVariableIsEmpty("KOKEI_ROOT") && QFileInfo(script).isReadable())
+        qputenv("KIZAMI_STARTUP", QFile::encodeName(script));
+    Kizami window;
     window.show();
-    terminal->setFocus();
-
     return app.exec();
 }
